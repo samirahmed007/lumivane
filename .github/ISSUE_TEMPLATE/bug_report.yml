@@ -1,0 +1,78 @@
+name: Bug report
+description: Something in Lumivane does not work as expected
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What went wrong, and what did you expect instead?
+      placeholder: The Media Studio canvas is empty after generating an image …
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Lumivane version
+      description: Shown at the bottom right of the window, e.g. "v2.6.0"
+      placeholder: v2.6.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did it happen?
+      options:
+        - Browser app (localhost)
+        - Desktop app (Electron)
+        - Public deployment (Vercel)
+        - Self-hosted server
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of the app?
+      options:
+        - Overview
+        - Playground
+        - Media Studio
+        - Providers
+        - Routing & Combos
+        - API Keys / Gateway
+        - MCP
+        - Skills
+        - Settings
+        - About
+        - Desktop app / installer
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      description: The log panel at the bottom of the app, or the browser console.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues and this has not been reported yet.
+          required: true

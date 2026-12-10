@@ -1,0 +1,47 @@
+name: Feature request
+description: Suggest an idea for Lumivane
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the problem first — the solution usually becomes obvious afterwards.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would the solution look like?
+      description: How should the app behave? Which screen, which button, which option?
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of the app?
+      options:
+        - Playground
+        - Media Studio
+        - Providers / Routing
+        - Gateway / API
+        - MCP / Skills
+        - Agent workspace
+        - Desktop app
+        - Deployment / Infrastructure
+        - Something else
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched the existing issues and this idea has not been requested yet.
+          required: true

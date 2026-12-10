@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Live instance
+    url: https://lumivane-mu.vercel.app
+    about: Try the current release before reporting a bug.
+  - name: Documentation
+    url: https://github.com/samirahmed007/lumivane#readme
+    about: Features, deployment, gateway API and configuration.

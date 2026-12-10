@@ -4,41 +4,61 @@
 
 # Lumivane
 
-### Multi‑provider AI router · Premium Playground · Agentic Workspace · Media Studio
+### Multi‑provider AI gateway · LLM router · Agent studio · Image & video studio · MCP client
 
-**One app for every model you own — chat, code, images and video behind a single endpoint.**
+**One app for every model you own — chat, code, images and video behind a single, OpenAI‑compatible endpoint.**
 
+[![Live demo](https://img.shields.io/badge/live%20demo-lumivane--mu.vercel.app-7c5cff?logo=vercel&logoColor=white)](https://lumivane-mu.vercel.app)
+[![Deploy to Vercel](https://img.shields.io/badge/deploy-Vercel-000?logo=vercel&logoColor=white)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fsamirahmed007%2Flumivane.git)
+[![Vercel deployment](https://img.shields.io/badge/vercel-lumivane--mu.vercel.app-000?logo=vercel&logoColor=white)](https://lumivane-mu.vercel.app)
+[![GitHub stars](https://img.shields.io/github/stars/samirahmed007/lumivane?style=social)](https://github.com/samirahmed007/lumivane/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/samirahmed007/lumivane?style=social)](https://github.com/samirahmed007/lumivane/network/members)
 [![Next.js](https://img.shields.io/badge/Next.js-16-000?logo=next.js)](https://nextjs.org)
 [![React](https://img.shields.io/badge/React-19-087ea4?logo=react)](https://react.dev)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178c6?logo=typescript)](https://www.typescriptlang.org)
-[![License](https://img.shields.io/badge/license-MIT-8b5cf6)](LICENSE)
-[![Vercel](https://img.shields.io/badge/deploy-Vercel-000?logo=vercel)](https://vercel.com)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-38bdf8?logo=tailwindcss)](https://tailwindcss.com)
+[![Electron](https://img.shields.io/badge/desktop-Electron-47848F?logo=electron&logoColor=white)](https://www.electronjs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6)](LICENSE)
 
-[Overview](#overview) · [Features](#features) · [Screens](#screens) · [Quick start](#quick-start) · [Desktop app](#desktop-app) · [Deployment](#deployment) · [Gateway API](#gateway-api) · [Configuration](#configuration) · [Architecture](#architecture) · [Author](#author)
+[**🌐 Open the live app**](https://lumivane-mu.vercel.app) · [**🚀 Deploy your own copy in one click**](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fsamirahmed007%2Flumivane.git) · [**🖥️ Download the desktop app**](#desktop-app) · [**📖 Docs & API**](#gateway-api)
 
 </div>
 
 ---
 
-## Overview
+## What is Lumivane?
 
-**Lumivane** is a self‑hostable AI control centre. It puts every provider you use — OpenAI‑compatible APIs, Anthropic‑style endpoints, free keyless image models, video engines — behind **one interface and one API**.
+**Lumivane** is a self‑hostable **AI control centre** — an *AI gateway*, *LLM router*, *chat playground*, *agent workspace* and *media studio* in one application.
 
-* **Route** every request through a fallback chain of providers and models.
-* **Chat** in a premium Playground with streaming, tools, voice input, web search, skills and an agentic workspace.
-* **Generate** images and clips in the Media Studio, with reference images, image‑to‑video, clip extension, comparison and a full‑screen preview.
-* **Expose** everything you configured as an OpenAI‑ and Anthropic‑compatible `/v1` endpoint — usable from Claude Code, Cline, Codex, VS Code, Continue or your own script.
-* **Install** it as a desktop app (system tray, own data folder) or run it in the cloud on Vercel.
+It puts every provider you use behind **one interface and one API**:
 
-No account, no cloud dependency, no key required to try it: the catalogue ships with free, keyless providers.
+| If you want… | Lumivane gives you… |
+|---|---|
+| One URL for all your models | an **OpenAI‑compatible** `/v1/chat/completions` and an **Anthropic‑compatible** `/v1/messages` endpoint |
+| A fallback when a provider is down | **combos** — ordered chains of provider + model with automatic failover |
+| A serious chat UI | the **Playground**: streaming, voice input, attachments, search, branching, export, tools |
+| An agent that really works | the **agent workspace**: files, patches, shell, plan, web research, sub‑agents, **MCP** tools, **skills** |
+| Images and video in the same place | the **Media Studio**: text‑to‑image, image‑to‑video, clip extension, comparison, full screen |
+| To use it from Claude Code, Cline or Codex | the same gateway, with your own API keys |
+| To run it yourself | one `npm install`, or one click on Vercel, or a Windows/macOS/Linux desktop app |
+
+No account, no cloud dependency and **no key required to try it**: the catalogue ships with free, keyless providers.
+
+---
+
+## 🔎 Keywords
+
+> **AI gateway, LLM router, multi‑provider AI dashboard, OpenAI‑compatible proxy, Anthropic API proxy, Claude Code proxy, AI chat playground, ChatGPT alternative, self‑hosted AI, AI agent workspace, MCP client (Model Context Protocol), AI skills engine, text‑to‑image studio, image‑to‑video, free AI image generator, prompt library, fallback chain, model router, AI observability, Next.js AI app, Electron desktop AI app, Vercel AI deployment, PostgreSQL AI backend**
+
+<sub>Search terms for this repository: <code>ai gateway</code> · <code>llm router</code> · <code>openai api proxy</code> · <code>anthropic compatible api</code> · <code>claude code proxy</code> · <code>ai chat ui</code> · <code>ai agent</code> · <code>mcp client</code> · <code>text to image</code> · <code>self hosted ai</code></sub>
 
 ---
 
 ## Features
 
 ### 🧭 Routing & fallback
-- Combos (named model routes) with an ordered list of targets and automatic failover.
-- `auto` mode: the chain decides, the first answer wins, the rest are kept as a fallback.
+- **Combos** (named model routes) with an ordered list of targets and automatic failover.
+- `auto` mode: the chain decides, the first answer wins, the rest stay as a fallback.
 - Per‑model toggles, "single attempt" switches, capability tests (chat / stream / tools / vision / reasoning) and automatic endpoint detection for custom providers.
 - Any OpenAI‑compatible endpoint can be added in seconds: base URL, key, auth header, extra body fields.
 
@@ -113,39 +133,21 @@ npm start          # http://localhost:3000
 
 ---
 
-## Desktop app
-
-The browser app cannot live in the system tray, so Lumivane ships a small Electron shell:
-
-* starts the app (and its server) in the background,
-* **closing the window hides it to the tray** — the server keeps running,
-* tray menu: *Open Lumivane*, *Open in browser*, *Start with system*, *Quit (stops the server)*.
-
-```bash
-# from the project root
-npm install && npm run build
-
-# build the installer (Windows .exe, macOS .dmg, Linux AppImage/deb)
-bash scripts/desktop/build.sh
-
-# the installer lands in desktop/dist
-```
-
-| Windows | macOS | Linux |
-|---|---|---|
-| `desktop/dist/Lumivane-2.6.0-Setup.exe` | `desktop/dist/Lumivane-2.6.0.dmg` | `desktop/dist/Lumivane-2.6.0.AppImage` |
-
-The desktop app keeps its data (settings, chats, keys, generated media, workspaces) in the user profile, so updating the app never loses anything.
-
-> A step by step walkthrough of the desktop build lives in [`desktop/README.md`](desktop/README.md).
-
----
-
 ## Deployment
 
-### Cloud (Vercel)
+### ☁️ Live (Vercel)
 
-Lumivane runs on Vercel out of the box:
+The public instance runs the current release and needs **no account and no access code**:
+
+| | |
+|---|---|
+| **Live app** | <https://lumivane-mu.vercel.app> |
+| **Vercel project** | <https://vercel.com/samirahmed007-gmailcoms-projects/lumivane> |
+| **One‑click deploy** | <https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fsamirahmed007%2Flumivane.git> |
+
+A one‑click deploy copies this repository into your own Vercel account and starts a fresh instance.
+
+### Deploy your own copy
 
 ```bash
 vercel link
@@ -167,9 +169,9 @@ Without them Lumivane still runs, but the serverless file system is ephemeral: c
 
 What works in the cloud: every page, the Playground (streaming, tools, web, skills, MCP), the full Media Studio, the `/v1` gateway, providers, routing, keys, settings and logs.
 
-What needs a local file system ( desktop, self‑hosted server, or a Vercel machine with a persistent disk): the **agent workspace**, the **integrated terminal**, the **file browser** and **publishing a folder to a live URL**. Those endpoints answer with a clear message instead of failing in the middle of an operation.
+What needs a local file system (desktop, self‑hosted server, or a Vercel machine with a persistent disk): the **agent workspace**, the **integrated terminal**, the **file browser** and **publishing a folder to a live URL**. Those endpoints answer with a clear message instead of failing in the middle of an operation.
 
-### Self‑hosted (any server)
+### 🏠 Self‑hosted (any server)
 
 ```bash
 npm ci
@@ -250,6 +252,7 @@ src/
     workspace.ts       Sandbox projects, file operations, terminal
     mcp.ts             MCP client (stdio / HTTP / SSE)
     skills.ts          Skill catalogue and import
+    version.ts         The single source of truth for the version and the changelog
 desktop/               Electron shell (tray app) + installer configuration
 scripts/               Build, verification and release helpers
 skills/                The bundled skill catalogue
@@ -273,6 +276,10 @@ bash scripts/publish/verify-public.sh   # the packaged site, end to end
 ```
 
 ---
+
+## Contributing
+
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow, the coding style and how to get a change merged.
 
 ## Author
 
