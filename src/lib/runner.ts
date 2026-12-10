@@ -1,0 +1,1085 @@
+import fs from "node:fs";
+import { completeChat, estTokens, resolveRef, StreamBroken, streamChat } from "./llm";
+import { applyEv } from "./reduce";
+import * as store from "./store";
+import { log, errMsg } from "./logbuf";
+import { listSkills } from "./skills";
+import { callMcp, mcpCatalogText } from "./mcp";
+import { fetchUrlText, webSearch } from "./web";
+import { extractBlocks } from "./codemeta";
+import * as ws from "./workspace";
+import { mimeOf } from "./paths";
+import type { Att, Chat, Ev, Msg, Part, Project, Settings, Skill } from "./types";
+
+type LlmMsg = { role: "user" | "assistant"; content: string | { type: string; text?: string; image_url?: { url: string } }[] };
+type ToolPart = Extract<Part, { type: "tool" }>;
+type Flags = { thinking?: boolean; web?: boolean; agent?: boolean };
+
+export interface Run {
+  id: string;
+  chatId: string;
+  chat: Chat;
+  status: "running" | "done" | "error" | "stopped";
+  events: Ev[];
+  listeners: Set<(ev: Ev, i: number) => void>;
+  ac: AbortController;
+  approvals: Map<string, (r: { allow: boolean; always?: boolean }) => void>;
+  msg: Msg;
+  startedAt: number;
+  lastPersist: number;
+  persisting?: Promise<void>;
+  projectId?: string;
+}
+
+const g = globalThis as typeof globalThis & { __lmvRuns?: Map<string, Run> };
+const runs = (g.__lmvRuns ??= new Map());
+export const getRun = (id: string) => runs.get(id);
+export const activeRunForChat = (chatId: string) => [...runs.values()].find((r) => r.chatId === chatId && r.status === "running");
+
+function emit(run: Run, ev: Ev) {
+  applyEv(run.msg, ev);
+  run.events.push(ev);
+  for (const l of run.listeners) l(ev, run.events.length - 1);
+  if (Date.now() - run.lastPersist > 2500) void persist(run);
+}
+
+async function persist(run: Run) {
+  run.lastPersist = Date.now();
+  const prev = run.persisting ?? Promise.resolve();
+  run.persisting = prev.then(async () => {
+    run.chat.updatedAt = Date.now();
+    await store.put("chats", run.chat.id, run.chat).catch((e) => log("error", "runner", "Persist failed", errMsg(e)));
+  });
+  return run.persisting;
+}
+
+export function subscribe(run: Run, from: number, cb: (ev: Ev, i: number) => void) {
+  for (let i = from; i < run.events.length; i++) cb(run.events[i], i);
+  run.listeners.add(cb);
+  return () => run.listeners.delete(cb);
+}
+
+export function stopRun(id: string) {
+  const r = runs.get(id);
+  if (!r || r.status !== "running") return false;
+  r.ac.abort(new Error("stopped by user"));
+  for (const [, res] of r.approvals) res({ allow: false });
+  return true;
+}
+
+export function approveTool(runId: string, toolId: string, allow: boolean, always?: boolean) {
+  const r = runs.get(runId);
+  const cb = r?.approvals.get(toolId);
+  if (!cb) return false;
+  cb({ allow, always });
+  return true;
+}
+
+/* ───────────── Sink (batches text deltas) ───────────── */
+interface Sink {
+  text(d: string): void;
+  think(d: string): void;
+  emit(ev: Ev): void;
+  flush(): void;
+}
+function mkSink(run: Run): Sink {
+  let tb = "";
+  let tt = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (tb) {
+      const d = tb;
+      tb = "";
+      emit(run, { t: "text", d });
+    }
+    if (tt) {
+      const d = tt;
+      tt = "";
+      emit(run, { t: "think", d });
+    }
+  };
+  const sched = () => {
+    if (!timer) timer = setTimeout(flush, 35);
+  };
+  return {
+    text(d) {
+      if (tt) flush();
+      tb += d;
+      sched();
+    },
+    think(d) {
+      if (tb) flush();
+      tt += d;
+      sched();
+    },
+    emit(ev) {
+      flush();
+      emit(run, ev);
+    },
+    flush,
+  };
+}
+
+/* ───────────── Prompts & tool protocol ───────────── */
+const TOOL_DOCS: Record<string, string> = {
+  list_files: `list_files — list a directory.\n<tool name="list_files">\n<path>.</path>\n<recursive>false</recursive>\n</tool>`,
+  read_file: `read_file — read a text file (optionally a line range).\n<tool name="read_file">\n<path>src/index.ts</path>\n<start_line>1</start_line>\n<end_line>200</end_line>\n</tool>`,
+  write_file: `write_file — create a NEW file or fully replace one. Always write the COMPLETE file, never placeholders.\n<tool name="write_file">\n<path>src/app/page.tsx</path>\n<content>\n...entire file...\n</content>\n</tool>`,
+  apply_patch: `apply_patch — edit an EXISTING file with SEARCH/REPLACE blocks (preferred over rewriting). The user is asked to approve. SEARCH must match the file text exactly. Several blocks allowed.\n<tool name="apply_patch">\n<path>src/app/page.tsx</path>\n<diff>\n<<<<<<< SEARCH\nold lines\n=======\nnew lines\n>>>>>>> REPLACE\n</diff>\n</tool>`,
+  delete_path: `delete_path — delete a file/folder.\n<tool name="delete_path">\n<path>old.txt</path>\n</tool>`,
+  move_path: `move_path — rename/move.\n<tool name="move_path">\n<from>a.txt</from>\n<to>b.txt</to>\n</tool>`,
+  search_files: `search_files — regex search across files.\n<tool name="search_files">\n<pattern>useState</pattern>\n<path>src</path>\n<include>*.tsx</include>\n</tool>`,
+  run_command: `run_command — run a shell command in the workspace terminal (bash). Foreground commands wait for completion (installs/builds can take minutes). For dev servers / long-running processes set background true (use a port 4100-4199). Output is shown to the user live in the Terminal panel. Package installs (npm/pip/cargo/… install, npx downloads, git clone) and any command in a LOCAL folder pause for the user's permission — if denied, do not retry; continue without the dependency.\n<tool name="run_command">\n<command>npm install</command>\n<cwd>.</cwd>\n<background>false</background>\n<timeout>1800</timeout>\n</tool>`,
+  stop_process: `stop_process — stop a background process by pid.\n<tool name="stop_process">\n<pid>1234</pid>\n</tool>`,
+  web_search: `web_search — search the web (free).\n<tool name="web_search">\n<query>next.js 16 app router caching</query>\n</tool>`,
+  fetch_url: `fetch_url — fetch a web page as text.\n<tool name="fetch_url">\n<url>https://example.com</url>\n</tool>`,
+  update_plan: `update_plan — publish/refresh the live to-do plan shown to the user with a progress bar. [ ]=todo [~]=doing [x]=done. Send the FULL list every time.\n<tool name="update_plan">\n<items>\n- [x] Scaffold project\n- [~] Build dashboard UI\n- [ ] Run build & verify\n</items>\n</tool>`,
+  load_skill: `load_skill — load the full instructions of a skill from the catalog.\n<tool name="load_skill">\n<name>fullstack</name>\n</tool>`,
+  spawn_subagent: `spawn_subagent — delegate a focused sub-task to an isolated sub-agent with its own context (roles: explore = read-only codebase research, research = web research, coder = implements a self-contained change, reviewer = reviews/tests). Returns its report.\n<tool name="spawn_subagent">\n<role>explore</role>\n<task>Find where authentication is implemented and summarise it.</task>\n</tool>`,
+  mcp_call: `mcp_call — call a tool of an MCP server from the MCP catalog below.\n<tool name="mcp_call">\n<server>deepwiki</server>\n<tool>ask_question</tool>\n<args>{"repoName":"vercel/next.js","question":"..."}</args>\n</tool>`,
+  create_archive: `create_archive — zip files/folders for the user to download (node_modules/.git excluded).\n<tool name="create_archive">\n<paths>\nsrc\npackage.json\n</paths>\n<name>my-project</name>\n</tool>`,
+  extract_archive: `extract_archive — extract a .zip/.tar/.tgz inside the workspace.\n<tool name="extract_archive">\n<path>uploads/project.zip</path>\n<dest>project</dest>\n</tool>`,
+  publish_site: `publish_site — publish a static folder (must contain index.html) to a live URL.\n<tool name="publish_site">\n<dir>out</dir>\n</tool>`,
+};
+const ALL_TOOLS = Object.keys(TOOL_DOCS);
+/** Tools that need a workspace on disk (not available in a cloud deployment). */
+const WORKSPACE_TOOLS = new Set(["list_files", "read_file", "write_file", "apply_patch", "delete_path", "move_path", "search_files", "run_command", "stop_process", "spawn_subagent", "create_archive", "extract_archive", "publish_site"]);
+const ROLE_TOOLS: Record<string, string[]> = {
+  explore: ["list_files", "read_file", "search_files", "web_search", "fetch_url", "mcp_call", "load_skill"],
+  research: ["web_search", "fetch_url", "mcp_call", "load_skill"],
+  reviewer: ["list_files", "read_file", "search_files", "run_command", "web_search", "fetch_url", "mcp_call"],
+  coder: ALL_TOOLS.filter((t) => !["spawn_subagent", "update_plan", "publish_site"].includes(t)),
+};
+
+function protocol(tools: string[], mcp: string, skills: Skill[]) {
+  return `# TOOL PROTOCOL
+You act through tools using this exact XML format. Emit ONE tool call per message, put it at the END of your message, and STOP right after the closing </tool> tag — the result arrives in the next message as <tool_result>. Never invent tool results.
+Parameter values are raw text (no escaping, no JSON quoting except where a JSON args field is shown).
+
+${tools.map((t) => TOOL_DOCS[t]).join("\n\n")}
+${mcp ? `\n# MCP CATALOG (call with mcp_call: server :: tool(args))\n${mcp}\n` : ""}
+${skills.length ? `\n# SKILL CATALOG (load_skill name)\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}\n` : ""}`;
+}
+
+const AGENT_RULES = `# HOW YOU WORK (Lumivane Agent)
+You are an autonomous senior software engineer with FULL access to a sandboxed workspace (files + a real bash terminal + internet). You build, install, run, test and fix until the task is truly complete.
+1. NARRATE: before every tool call write one short sentence of what you are about to do and why; after a result, one short sentence of what it achieved (or what failed and your fix). Keep it natural, no filler.
+2. PLAN: for any multi-step task your FIRST action is update_plan (4-12 verifiable items). Update it after finishing each item (mark done, set next to doing). Never leave items unfinished unless truly blocked.
+3. LONG-HORIZON: keep going until the entire task is done and verified — do not stop midway, do not ask for permission to continue, do not restart finished work. If your output limit cuts you off, you will be asked to continue: resume exactly where you stopped. For very long jobs keep notes in .lumivane/PROGRESS.md (goal, done, next) so work survives context compaction; read it first if it exists.
+4. FILES: use write_file for new files (complete content, no TODO placeholders, no "rest of file" shortcuts). For existing files use apply_patch (SEARCH/REPLACE) — do not rewrite whole files. Split very large files into modules. ALL project files belong directly in the workspace root — never create a nested project folder unless the user asks for one (scaffold with \`npx create-next-app@latest . ...\`, where the dot means THIS folder).
+5. EXECUTE: install dependencies with run_command (e.g. npm install — NODE_ENV is development, devDependencies install). **Installing packages or toolchains ALWAYS requires the user's permission** — the run pauses and asks. If they deny, never retry: write the code by hand, drop the dependency, or tell them exactly what to install. Prefer non-interactive flags (--yes). Start servers with background=true on ports 4100-4199, then verify with curl. After building anything, RUN it (build/test/start) and fix every error. Read error output carefully; fix root causes.
+5b. LOCAL FOLDERS: when the workspace is a LOCAL folder on the user's machine, every write, patch, delete and command needs their permission too. Their files are real — never delete or overwrite anything you did not create, and never run destructive commands.
+6. VERIFY: finish only after you have evidence (build passes, server responds, tests green). Final message: a concise summary of what was built, how to run it, where the preview is (port) and anything left.
+7. Be honest: report failures plainly. Never claim something works without having run it. Do not delete user data outside the workspace. No sudo.`;
+
+function baseSystem(ctx: Ctx, mode: "chat" | "agent", tools: string[]) {
+  const date = new Date().toString();
+  const parts: string[] = [];
+  parts.push(`You are Lumivane, a premium AI assistant created for Samir Uddin Ahmed's Lumivane platform. Current date/time: ${date}.`);
+  if (ctx.settings.systemPrompt) parts.push(`# USER INSTRUCTIONS\n${ctx.settings.systemPrompt}`);
+  if (mode === "agent") {
+    parts.push(AGENT_RULES);
+    if (ctx.project) parts.push(`# WORKSPACE\nProject folder: ${ctx.project.name} (${ctx.project.kind === "local" ? "LOCAL folder on the user's machine — be careful, changes are real" : "managed workspace"}). All paths are relative to it. OS: ${process.platform}. Node ${process.version}.`);
+  } else {
+    parts.push(`# STYLE\nAnswer helpfully in well-structured Markdown. Give COMPLETE answers; never truncate code or write "rest unchanged". When you output a complete file use a fenced block whose info string carries the path, e.g. \`\`\`tsx title="src/App.tsx" — those blocks can be saved to the user's workspace. If you run out of space you will be asked to continue; continue seamlessly inside the same code block.`);
+  }
+  if (ctx.flags.thinking) parts.push(`# THINKING MODE\nBefore answering, reason carefully step by step inside <think>...</think> tags (private scratchpad), then give the final answer after the closing tag.`);
+  for (const s of ctx.activeSkills) parts.push(`# ACTIVE SKILL: /${s.name} — ${s.title}\n${s.instructions}`);
+  if (tools.length) parts.push(protocol(tools, ctx.mcpText, mode === "agent" ? ctx.allSkills.filter((s) => s.enabled) : []));
+  return parts.join("\n\n");
+}
+
+/* ───────────── Tool block parsing ───────────── */
+interface ParsedTool {
+  name: string;
+  args: Record<string, string>;
+  complete: boolean;
+}
+const BLOCK_PARAMS = new Set(["content", "diff", "command", "args", "task", "items", "text"]);
+export function parseToolBlock(s: string): ParsedTool | null {
+  const m = /^<tool name=["']?([\w.-]+)["']?>/.exec(s);
+  if (!m) return null;
+  let body = s.slice(m[0].length);
+  const end = body.indexOf("</tool>");
+  const complete = end >= 0;
+  if (complete) body = body.slice(0, end);
+  const args: Record<string, string> = {};
+  const clean = (tag: string, v: string) => (BLOCK_PARAMS.has(tag) ? v.replace(/^\r?\n/, "").replace(/\r?\n$/, "") : v.trim());
+  let i = 0;
+  for (;;) {
+    const re = /<([a-z_]+)>/g;
+    re.lastIndex = i;
+    const mm = re.exec(body);
+    if (!mm) break;
+    const tag = mm[1];
+    const start = mm.index + mm[0].length;
+    let close = -1;
+    let from = start;
+    for (;;) {
+      const c = body.indexOf(`</${tag}>`, from);
+      if (c < 0) break;
+      if (/^\s*(<[a-z_]+>|$)/.test(body.slice(c + tag.length + 3))) {
+        close = c;
+        break;
+      }
+      from = c + 1;
+    }
+    if (close < 0) {
+      args[tag] = clean(tag, body.slice(start));
+      break;
+    }
+    args[tag] = clean(tag, body.slice(start, close));
+    i = close + tag.length + 3;
+  }
+  return { name: m[1], args, complete };
+}
+
+function toolXml(name: string, args: Record<string, string>, maxArg = 100000) {
+  return `<tool name="${name}">\n${Object.entries(args).map(([k, v]) => `<${k}>${BLOCK_PARAMS.has(k) ? "\n" : ""}${v.length > maxArg ? v.slice(0, maxArg) + `\n…[${v.length - maxArg} chars omitted from history; re-read the file if needed]` : v}${BLOCK_PARAMS.has(k) ? "\n" : ""}</${k}>`).join("\n")}\n</tool>`;
+}
+
+/* ───────────── Context ───────────── */
+interface Ctx {
+  run: Run;
+  chat: Chat;
+  settings: Settings;
+  ref: string;
+  flags: Flags;
+  project?: Project;
+  sink: Sink;
+  allowAll: boolean;
+  depth: number;
+  allSkills: Skill[];
+  activeSkills: Skill[];
+  mcpText: string;
+  plan: { text: string; status: "todo" | "doing" | "done" }[];
+  signal: AbortSignal;
+  vision: boolean;
+  ctxWindow: number;
+  compactSlack: number;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const CONT = "Your previous message was cut off before it finished. Continue EXACTLY from where it stopped — output only the remaining text. Do not repeat anything already written, do not add a preface, and do not re-open code fences or tool tags that are already open.";
+
+function partialLen(full: string, markers: string[], from: number) {
+  let best = 0;
+  for (const mk of markers) {
+    const max = Math.min(mk.length - 1, full.length - from);
+    for (let k = max; k > best; k--) {
+      if (full.endsWith(mk.slice(0, k))) {
+        best = k;
+        break;
+      }
+    }
+  }
+  return best;
+}
+
+interface Turn {
+  full: string;
+  text: string;
+  tool?: ParsedTool;
+  toolId?: string;
+  finish: string;
+  unclosed: boolean;
+}
+
+async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boolean; sink: Sink; quiet?: boolean; onToolOpen?: (name: string) => string; onToolProgress?: (id: string, chars: number, tail: string) => void }): Promise<Turn> {
+  const { sink } = o;
+  let full = "";
+  let emitted = 0;
+  let mode: "text" | "think" = "text";
+  let toolStart = -1;
+  let toolId: string | undefined;
+  let complete = false;
+  let lastProg = 0;
+  let cont = 0;
+  let emptyRetries = 0;
+  let stopRetries = 0;
+  let finish = "stop";
+  let usageSeen = false;
+  let promptChars = 0;
+  const MAXCONT = 80;
+  const markers = o.tools ? ["<tool name=", "<think>", "</think>"] : ["<think>", "</think>"];
+  const emitText = (s: string) => {
+    if (!s || o.quiet) return;
+    if (mode === "think") sink.think(s);
+    else sink.text(s);
+  };
+  const proc = (final: boolean) => {
+    while (toolStart < 0) {
+      let best = -1;
+      let bm = "";
+      for (const mk of markers) {
+        const i = full.indexOf(mk, emitted);
+        if (i >= 0 && (best < 0 || i < best)) {
+          best = i;
+          bm = mk;
+        }
+      }
+      if (best >= 0) {
+        emitText(full.slice(emitted, best));
+        if (bm === "<tool name=") {
+          toolStart = best;
+          emitted = best;
+        } else {
+          emitted = best + bm.length;
+          mode = bm === "<think>" ? "think" : "text";
+        }
+        continue;
+      }
+      const safe = final ? full.length : full.length - partialLen(full, markers, emitted);
+      emitText(full.slice(emitted, safe));
+      emitted = safe;
+      break;
+    }
+    if (toolStart >= 0) {
+      if (!toolId) {
+        const h = /^<tool name=["']?([\w.-]+)["']?>/.exec(full.slice(toolStart, toolStart + 120));
+        if (h && o.onToolOpen) toolId = o.onToolOpen(h[1]);
+      }
+      if (toolId && o.onToolProgress && Date.now() - lastProg > 450) {
+        lastProg = Date.now();
+        o.onToolProgress(toolId, full.length - toolStart, full.slice(-1400));
+      }
+      if (full.indexOf("</tool>", toolStart) >= 0) complete = true;
+    }
+  };
+  let pending = "";
+  let dedupe = false;
+  const feed = (d: string) => {
+    if (dedupe) {
+      pending += d;
+      if (pending.length < 300) return;
+      d = dedupeOverlap(full, pending);
+      pending = "";
+      dedupe = false;
+    }
+    full += d;
+    restartCheck();
+    proc(false);
+  };
+  // A model that re-opens the same tool call while continuing abandons its earlier partial block: drop the stale part.
+  const restartCheck = () => {
+    if (toolStart < 0) return;
+    if (full.indexOf("</tool>", toolStart) >= 0) return;
+    const i2 = full.indexOf("<tool name=", toolStart + 12);
+    if (i2 > 0) {
+      log("info", "runner", "Model restarted its tool call during continuation — discarding the stale partial block");
+      full = full.slice(0, toolStart) + full.slice(i2);
+    }
+  };
+
+  for (;;) {
+    if (ctx.signal.aborted) throw new Error("aborted");
+    const reqMsgs: LlmMsg[] = cont === 0 && !full ? msgs : [...msgs, { role: "assistant", content: full }, { role: "user", content: `${CONT}\nYour message currently ends exactly with:\n«${full.slice(-220)}»\nContinue immediately after that point (do NOT start a new tool call or restart the file).` }];
+    promptChars = system.length + reqMsgs.reduce((n, m) => n + (typeof m.content === "string" ? m.content.length : 0), 0);
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    ctx.signal.addEventListener("abort", onAbort);
+    let broken = false;
+    let got = false;
+    finish = "stop";
+    dedupe = cont > 0;
+    pending = "";
+    try {
+      for await (const ev of streamChat(ctx.ref, { messages: [{ role: "system", content: system }, ...reqMsgs], max_tokens: ctx.settings.maxOutputTokens ? Math.min(32768, ctx.settings.maxOutputTokens * 2 ** Math.floor(cont / 3)) : undefined, signal: ac.signal })) {
+        if (ev.k === "route") {
+          if (!o.quiet) sink.emit({ t: "meta", model: { providerId: ev.p.id, providerName: ev.p.name, modelId: ev.m.id, ref: ctx.ref, label: ev.m.name || ev.m.id } });
+        } else if (ev.k === "text") {
+          got = true;
+          feed(ev.d);
+          if (complete) {
+            ac.abort();
+            break;
+          }
+        } else if (ev.k === "reasoning") {
+          got = true;
+          if (!o.quiet) sink.think(ev.d);
+        } else if (ev.k === "finish") {
+          finish = ev.reason;
+          if (!o.quiet && ev.usage) {
+            if (ev.usage.prompt || ev.usage.completion) usageSeen = true;
+            sink.emit({ t: "usage", prompt: ev.usage.prompt, completion: ev.usage.completion });
+          }
+        }
+      }
+    } catch (e) {
+      if (ctx.signal.aborted) throw new Error("aborted");
+      if (!complete) {
+        if (e instanceof StreamBroken || got) {
+          broken = true;
+          log("warn", "runner", "Stream broke mid-response — will continue", errMsg(e));
+        } else throw e;
+      }
+    } finally {
+      ctx.signal.removeEventListener("abort", onAbort);
+    }
+    if (dedupe && pending) {
+      full += dedupeOverlap(full, pending);
+      pending = "";
+      dedupe = false;
+      proc(false);
+    }
+    if (complete) break;
+    if (cont > 0 && !got) break;
+    if ((finish === "length" || broken) && cont < MAXCONT) {
+      cont++;
+      sink.emit({ t: "status", text: `Output cut off by the provider — continuing from where it stopped (#${cont})…` });
+      if (broken) await sleep(800);
+      continue;
+    }
+    if (!got && !full.trim()) {
+      if (emptyRetries++ < 3) {
+        sink.emit({ t: "status", text: "Empty response — retrying…" });
+        await sleep(1200 * emptyRetries);
+        continue;
+      }
+      throw new Error("The model returned an empty response several times.");
+    }
+    const unclosedTool = toolStart >= 0 && !complete;
+    const oddFence = !o.tools && ((full.match(/```/g) || []).length % 2 === 1);
+    if ((unclosedTool || oddFence) && stopRetries < 2 && cont < MAXCONT) {
+      stopRetries++;
+      cont++;
+      sink.emit({ t: "status", text: "Response looked unfinished — asking the model to continue…" });
+      continue;
+    }
+    break;
+  }
+  proc(true);
+  sink.emit({ t: "status", text: "" });
+  // Providers that omit usage are estimated locally (~4 chars per token) so the
+  // UI can still report token consumption honestly (flagged as an estimate).
+  if (!o.quiet && !usageSeen) {
+    const completion = Math.ceil(full.length / 4);
+    const prompt = Math.ceil(promptChars / 4);
+    if (completion || prompt) sink.emit({ t: "usage", prompt, completion, estimated: true });
+  }
+  let tool: ParsedTool | undefined;
+  let text = full;
+  let fullTrim = full;
+  if (toolStart >= 0) {
+    text = full.slice(0, toolStart);
+    const endIdx = full.indexOf("</tool>", toolStart);
+    const block = endIdx >= 0 ? full.slice(toolStart, endIdx + 7) : full.slice(toolStart);
+    fullTrim = full.slice(0, toolStart) + block;
+    const p = parseToolBlock(block);
+    if (p && p.complete) tool = p;
+  }
+  return { full: fullTrim, text, tool, toolId, finish, unclosed: toolStart >= 0 && !tool };
+}
+
+function dedupeOverlap(full: string, add: string) {
+  const max = Math.min(300, add.length, full.length);
+  for (let k = max; k >= 12; k--) if (full.endsWith(add.slice(0, k))) return add.slice(k);
+  return add;
+}
+
+/* ───────────── History ───────────── */
+const trunc = (s: string, n: number) => (s.length > n ? s.slice(0, Math.floor(n * 0.7)) + `\n…[${s.length - n} chars truncated]…\n` + s.slice(-Math.floor(n * 0.25)) : s);
+
+function attachInfo(ctx: Ctx, atts: Att[] | undefined, inline: boolean): { text: string; images: string[] } {
+  if (!atts?.length) return { text: "", images: [] };
+  const lines: string[] = [];
+  const images: string[] = [];
+  for (const a of atts) {
+    lines.push(`- ${a.path || a.name} (${a.type || "file"}, ${Math.round(a.size / 1024)} KB)${a.extracted ? ` — ${a.extracted}` : ""}`);
+    if (!ctx.project || !a.path) continue;
+    try {
+      if (a.isImage || a.type?.startsWith("image/")) {
+        if (ctx.vision) {
+          const abs = ws.resolveIn(ctx.project, a.path);
+          if (fs.statSync(abs).size < 6_000_000) images.push(`data:${a.type || mimeOf(abs)};base64,${fs.readFileSync(abs).toString("base64")}`);
+        }
+      } else if (inline) {
+        const r = ws.readText(ctx.project, a.path, 60_000);
+        if (!r.binary) lines.push("```\n" + r.content.slice(0, 40000) + "\n```");
+      }
+    } catch {
+      /* unreadable */
+    }
+  }
+  return { text: `\n\n[Attached files — saved in the workspace]\n${lines.join("\n")}`, images };
+}
+
+function buildHistory(ctx: Ctx, upto: number, agent: boolean): LlmMsg[] {
+  const out: LlmMsg[] = [];
+  const msgs = ctx.chat.messages.slice(0, upto);
+  const lastImgIdx = new Set(msgs.map((m, i) => (m.attachments?.some((a) => a.isImage) ? i : -1)).filter((i) => i >= 0).slice(-3));
+  msgs.forEach((m, idx) => {
+    if (m.role === "user") {
+      const t = m.parts.map((p) => (p.type === "text" ? p.text : "")).join("\n");
+      const ai = attachInfo({ ...ctx, vision: ctx.vision && lastImgIdx.has(idx) }, m.attachments, !agent);
+      const text = t + ai.text;
+      out.push({ role: "user", content: ai.images.length ? [{ type: "text", text }, ...ai.images.map((u) => ({ type: "image_url", image_url: { url: u } }))] : text });
+    } else {
+      let acc = "";
+      for (const p of m.parts) {
+        if (p.type === "text") acc += p.text;
+        else if (p.type === "tool" && p.status !== "pending") {
+          const old = idx < msgs.length - 3;
+          acc += (acc ? "\n" : "") + toolXml(p.name, p.args, old ? 1200 : 20000);
+          out.push({ role: "assistant", content: acc });
+          out.push({ role: "user", content: `<tool_result name="${p.name}">\n${trunc(p.output || p.summary || "(no output)", old ? 1500 : 6000)}\n</tool_result>` });
+          acc = "";
+        }
+      }
+      if (m.status === "stopped" || m.status === "error") acc += `\n\n[This reply was interrupted${m.error ? `: ${m.error.slice(0, 160)}` : " by the user"}]`;
+      if (acc.trim()) out.push({ role: "assistant", content: acc });
+    }
+  });
+  // merge same-role neighbours
+  const merged: LlmMsg[] = [];
+  for (const m of out) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === m.role && typeof last.content === "string" && typeof m.content === "string") last.content += "\n\n" + m.content;
+    else merged.push({ ...m });
+  }
+  while (merged.length && merged[0].role !== "user") merged.shift();
+  return merged;
+}
+
+const msgLen = (m: LlmMsg) => (typeof m.content === "string" ? m.content.length : m.content.reduce((a, c) => a + (c.text?.length || 0) + (c.image_url ? 2500 : 0), 0));
+const totalTokens = (system: string, msgs: LlmMsg[]) => estTokens(system) + Math.ceil(msgs.reduce((a, m) => a + msgLen(m), 0) / 3.3);
+
+async function maybeCompact(ctx: Ctx, system: string, msgs: LlmMsg[]): Promise<LlmMsg[]> {
+  const limit = ctx.ctxWindow * ctx.settings.compactThreshold * ctx.compactSlack;
+  if (totalTokens(system, msgs) <= limit || msgs.length < 5) return msgs;
+  ctx.sink.emit({ t: "status", text: "Context window nearly full — compacting earlier conversation…" });
+  let keep = Math.min(4, msgs.length - 2);
+  while (keep < msgs.length - 1 && msgs[msgs.length - keep].role !== "assistant") keep++;
+  const first = msgs[0];
+  const mid = msgs.slice(1, msgs.length - keep);
+  const tail = msgs.slice(msgs.length - keep);
+  const flat = (m: LlmMsg) => `${m.role.toUpperCase()}: ${typeof m.content === "string" ? m.content : m.content.map((c) => c.text || "[image]").join(" ")}`;
+  let transcript = mid.map((m) => trunc(flat(m), 2500)).join("\n\n");
+  if (transcript.length > 70000) transcript = transcript.slice(0, 20000) + "\n…\n" + transcript.slice(-48000);
+  let summary = "";
+  try {
+    const r = await completeChat(ctx.ref, {
+      messages: [
+        { role: "system", content: "You compress an AI agent's working transcript into a dense briefing so the agent can continue the task seamlessly. Preserve: the user's goal and constraints, decisions, exact file paths created/modified, commands run and their key results, errors and fixes, current plan state, and precise next steps. Be factual; no fluff. Max 900 words." },
+        { role: "user", content: `Transcript to compress:\n\n${transcript}` },
+      ],
+      max_tokens: 1800,
+      signal: ctx.signal,
+    });
+    summary = r.text.trim();
+  } catch (e) {
+    log("warn", "runner", "Compaction summary failed; using heuristic compaction", errMsg(e));
+  }
+  if (!summary) summary = `(automatic heuristic compaction)\n` + mid.map((m) => trunc(flat(m), 400)).join("\n").slice(-9000);
+  if (ctx.plan.length) summary += `\n\nCurrent plan:\n${ctx.plan.map((p) => `- [${p.status === "done" ? "x" : p.status === "doing" ? "~" : " "}] ${p.text}`).join("\n")}`;
+  const firstText = typeof first.content === "string" ? first.content : first.content.map((c) => c.text || "").join("\n");
+  const rebuilt: LlmMsg[] = [{ role: "user", content: `${firstText}\n\n[CONTEXT COMPACTED — briefing of the work so far]\n${summary}\n\nContinue the task from where you left off. Do not redo finished work.` }, ...tail];
+  if (rebuilt[1] && rebuilt[1].role === "user") rebuilt.splice(1, 0, { role: "assistant", content: "Understood. Continuing from the briefing." });
+  ctx.sink.emit({ t: "status", text: `Context compacted: ${mid.length} earlier messages condensed into a briefing.` });
+  log("info", "runner", `Context compacted (${msgs.length} → ${rebuilt.length} messages)`);
+  // if compaction cannot get under the limit (tiny window / huge system prompt) relax the trigger to avoid thrashing
+  if (totalTokens(system, rebuilt) > limit) ctx.compactSlack = Math.min(4, ctx.compactSlack * 1.5);
+  // last resort: still too big → shrink tail tool results
+  if (totalTokens(system, rebuilt) > ctx.ctxWindow * 0.9) for (const m of rebuilt) if (typeof m.content === "string" && m.content.length > 6000) m.content = trunc(m.content, 6000);
+  return rebuilt;
+}
+
+/* ───────────── Tools ───────────── */
+function parsePlan(items: string) {
+  const out: { text: string; status: "todo" | "doing" | "done" }[] = [];
+  for (const line of items.split("\n")) {
+    const m = /^\s*(?:[-*]\s*)?\[([ xX~>/])\]\s*(.+)$/.exec(line);
+    if (m) out.push({ text: m[2].trim(), status: /x/i.test(m[1]) ? "done" : m[1] === " " ? "todo" : "doing" });
+  }
+  return out;
+}
+
+async function approval(ctx: Ctx, toolId: string, kind: "edit" | "write-new" | "delete" | "command" | "install", title: string, diff?: string): Promise<boolean> {
+  const local = ctx.project?.kind === "local";
+  const explicit = ctx.allowAll; // only set by the user clicking "Allow all for this run"
+  // Package installs / toolchain downloads touch the machine itself: they are
+  // NEVER auto-approved (no timeout, no setting, no project allow-all).
+  const isInstall = kind === "install";
+  const auto = explicit || (!isInstall && !local && ctx.settings.autoApproveEdits && (kind === "edit" || kind === "write-new"));
+  const need = isInstall ? !explicit : local ? !(explicit || ctx.project?.allowAll) : (kind === "edit" || kind === "delete") && !auto;
+  if (!need) return true;
+  const waitSec = isInstall || local ? 0 : Math.max(0, ctx.settings.editApprovalTimeoutSec ?? 0);
+  ctx.sink.emit({ t: "tool_up", id: toolId, patch: { status: "pending", meta: { approval: { kind, title, diff: diff?.slice(0, 8000), autoInSec: waitSec }, local: !!local } } });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const answer = new Promise<{ allow: boolean; always?: boolean; auto?: boolean }>((res) => {
+    ctx.run.approvals.set(toolId, res);
+    if (waitSec > 0) {
+      timer = setTimeout(() => {
+        if (ctx.run.approvals.delete(toolId)) res({ allow: true, auto: true });
+      }, waitSec * 1000);
+    }
+  });
+  const r = await answer;
+  if (timer) clearTimeout(timer);
+  ctx.run.approvals.delete(toolId);
+  if (ctx.signal.aborted) throw new Error("aborted");
+  ctx.sink.emit({ t: "tool_up", id: toolId, patch: { status: "running", meta: { approval: null } } });
+  if (r.auto) {
+    ctx.sink.emit({ t: "status", text: `No answer within ${waitSec}s — auto-approved “${title}”. Lower the timeout in Settings to be asked every time.` });
+    log("info", "agent", `Edit auto-approved after ${waitSec}s: ${title}`);
+  }
+  if (r.allow && r.always) ctx.allowAll = true;
+  return r.allow;
+}
+
+const need = (a: Record<string, string>, k: string) => {
+  if (!a[k]) throw new Error(`Missing required parameter <${k}>`);
+  return a[k];
+};
+
+async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ output: string; summary?: string; error?: boolean }> {
+  const a = call.args;
+  const sink = ctx.sink;
+  const up = (patch: Record<string, unknown>, append?: string) => sink.emit({ t: "tool_up", id, patch, append });
+  const P = ctx.project;
+  const needProject = () => {
+    if (!P) throw new Error("No workspace project is available for this chat.");
+    return P;
+  };
+  switch (call.name) {
+    case "list_files": {
+      const p = needProject();
+      const rel = a.path || ".";
+      if (a.recursive === "true") {
+        const files = ws.walk(p, rel, { maxFiles: 400, maxDepth: 6 });
+        return { output: files.join("\n") || "(empty)", summary: `${files.length} files` };
+      }
+      const e = ws.listDir(p, rel);
+      return { output: e.map((x) => (x.dir ? x.name + "/" : `${x.name} (${x.size}b)`)).join("\n") || "(empty directory)", summary: `${e.length} entries` };
+    }
+    case "read_file": {
+      const p = needProject();
+      const r = ws.readText(p, need(a, "path"), 3_000_000);
+      if (r.binary) return { output: `Binary file (${r.size} bytes) — cannot display.` };
+      const lines = r.content.split("\n");
+      const s = Math.max(1, parseInt(a.start_line) || 1);
+      const e = Math.min(lines.length, parseInt(a.end_line) || lines.length);
+      let out = lines.slice(s - 1, e).join("\n");
+      let note = "";
+      if (out.length > 40000) {
+        out = out.slice(0, 40000);
+        note = `\n…[truncated at 40000 chars; file has ${lines.length} lines — use start_line/end_line to read more]`;
+      }
+      return { output: out + note, summary: `${lines.length} lines` };
+    }
+    case "write_file": {
+      const p = needProject();
+      const path = need(a, "path");
+      const content = a.content ?? "";
+      const existing = ws.exists(p, path);
+      if (existing) {
+        const old = ws.readText(p, path, 2_000_000);
+        if (!(await approval(ctx, id, "edit", `Overwrite ${path}`, ws.miniDiff(old.content, content)))) return { output: "User denied this change. Ask what they want instead.", error: true, summary: "denied" };
+      } else if (!(await approval(ctx, id, "write-new", `Create ${path}`, `+ ${content.split("\n").slice(0, 40).join("\n+ ")}`))) return { output: "User denied creating this file.", error: true, summary: "denied" };
+      ws.writeText(p, path, content);
+      sink.emit({ t: "fs", path });
+      const n = content.split("\n").length;
+      return { output: `${existing ? "Updated" : "Created"} ${path} (${n} lines, ${content.length} bytes).`, summary: `${existing ? "Updated" : "Created"} · ${n} lines` };
+    }
+    case "apply_patch": {
+      const p = needProject();
+      const path = need(a, "path");
+      if (!ws.exists(p, path)) return { output: `File not found: ${path}. Use write_file to create it.`, error: true };
+      const old = ws.readText(p, path, 3_000_000);
+      const r = ws.applyDiff(old.content, need(a, "diff"));
+      if (r.errors.length && !r.applied) return { output: r.errors.join("\n"), error: true, summary: "no match" };
+      if (!(await approval(ctx, id, "edit", `Patch ${path}`, ws.miniDiff(old.content, r.content)))) return { output: "User denied this patch. Ask what they want instead.", error: true, summary: "denied" };
+      ws.writeText(p, path, r.content);
+      sink.emit({ t: "fs", path });
+      return { output: `Patched ${path}: ${r.applied} block(s) applied.${r.errors.length ? "\nWarnings:\n" + r.errors.join("\n") : ""}`, summary: `${r.applied} block(s) applied`, error: false };
+    }
+    case "delete_path": {
+      const p = needProject();
+      const path = need(a, "path");
+      if (!(await approval(ctx, id, "delete", `Delete ${path}`))) return { output: "User denied deletion.", error: true, summary: "denied" };
+      ws.removePath(p, path);
+      sink.emit({ t: "fs", path });
+      return { output: `Deleted ${path}`, summary: "Deleted" };
+    }
+    case "move_path": {
+      const p = needProject();
+      if (!(await approval(ctx, id, "write-new", `Move ${a.from} → ${a.to}`))) return { output: "User denied.", error: true, summary: "denied" };
+      ws.movePath(p, need(a, "from"), need(a, "to"));
+      sink.emit({ t: "fs" });
+      return { output: `Moved ${a.from} → ${a.to}`, summary: "Moved" };
+    }
+    case "search_files": {
+      const p = needProject();
+      const r = ws.grep(p, need(a, "pattern"), a.path || "", a.include || "");
+      return { output: r.join("\n") || "No matches.", summary: `${r.length} matches` };
+    }
+    case "run_command": {
+      const p = needProject();
+      const cmd = need(a, "command");
+      if (ws.isDangerous(cmd)) return { output: "Refused: this command looks destructive for the host system.", error: true, summary: "refused" };
+      const install = ws.isInstallCommand(cmd);
+      const local = p.kind === "local";
+      // Installs and anything touching a local folder always need the user's decision.
+      if (!(await approval(ctx, id, install ? "install" : "command", install ? `Install packages: ${cmd}` : `Run: ${cmd}`, cmd))) {
+        return {
+          output: install
+            ? "The user denied this package installation. Do NOT retry it. Continue the task without installing: hand-write the code, avoid the dependency, or explain exactly what the user must install themselves."
+            : "User denied running this command.",
+          error: true,
+          summary: "denied",
+        };
+      }
+      void local;
+      let last = 0;
+      let buffer = "";
+      const flushOut = () => {
+        if (buffer) {
+          sink.emit({ t: "tool_up", id, patch: {}, append: buffer });
+          buffer = "";
+        }
+      };
+      const r = await ws.runCommand(p, cmd, {
+        cwd: a.cwd,
+        timeoutSec: Math.min(7200, parseInt(a.timeout) || 1800),
+        background: a.background === "true",
+        signal: ctx.signal,
+        onData: (s) => {
+          buffer += s;
+          if (Date.now() - last > 350) {
+            last = Date.now();
+            flushOut();
+          }
+        },
+      });
+      flushOut();
+      sink.emit({ t: "fs" });
+      const tail = trunc(r.output.replace(/\x1b\[[0-9;]*m/g, ""), 12000);
+      if (r.stillRunning) return { output: `Process started in background (pid ${r.pid}).${r.ports.length ? ` Detected port(s): ${r.ports.join(", ")} — visible in the Preview tab.` : ""}\n--- output so far ---\n${tail}`, summary: `Running · pid ${r.pid}${r.ports[0] ? ` · :${r.ports[0]}` : ""}` };
+      if (r.timedOut) return { output: `Command timed out.\n${tail}`, error: true, summary: "timed out" };
+      return { output: `${tail}\n[exit code ${r.code}]`, error: r.code !== 0, summary: r.code === 0 ? "Exit 0" : `Exit ${r.code}` };
+    }
+    case "stop_process": {
+      const p = needProject();
+      const ok = ws.killProc(p.id, parseInt(need(a, "pid")));
+      return { output: ok ? "Process signalled." : "No such process.", summary: ok ? "Stopped" : "Not found" };
+    }
+    case "web_search": {
+      const r = await webSearch(need(a, "query"));
+      return { output: r.hits.map((h, i) => `${i + 1}. ${h.title}\n   ${h.url}\n   ${h.snippet}`).join("\n") || "No results. " + (r.error || ""), summary: `${r.hits.length} results · ${r.engine}` };
+    }
+    case "fetch_url": {
+      const t = await fetchUrlText(need(a, "url"), 24000);
+      return { output: t, summary: `${t.length} chars` };
+    }
+    case "update_plan": {
+      const items = parsePlan(need(a, "items"));
+      if (!items.length) return { output: "No plan items parsed. Use lines like '- [ ] text'.", error: true };
+      ctx.plan = items;
+      sink.emit({ t: "plan", items });
+      const d = items.filter((i) => i.status === "done").length;
+      return { output: `Plan updated: ${d}/${items.length} done.`, summary: `${d}/${items.length} done` };
+    }
+    case "load_skill": {
+      const s = ctx.allSkills.find((x) => x.name === need(a, "name").replace(/^\//, ""));
+      if (!s) return { output: `Unknown skill. Available: ${ctx.allSkills.map((x) => x.name).join(", ")}`, error: true };
+      return { output: s.instructions, summary: `Loaded /${s.name}` };
+    }
+    case "spawn_subagent": {
+      const role = ROLE_TOOLS[a.role] ? a.role : "explore";
+      const rep = await runSubAgent(ctx, role, need(a, "task"), id);
+      return { output: rep, summary: `${role} finished` };
+    }
+    case "mcp_call": {
+      let args: Record<string, unknown> = {};
+      try {
+        args = a.args ? JSON.parse(a.args) : {};
+      } catch {
+        return { output: "args must be valid JSON", error: true };
+      }
+      const t = await callMcp(need(a, "server"), need(a, "tool"), args, { projectId: ctx.project?.id });
+      return { output: trunc(t, 20000), summary: `${a.server}::${a.tool}` };
+    }
+    case "create_archive": {
+      const p = needProject();
+      const paths = (a.paths || ".").split("\n").map((s) => s.trim()).filter(Boolean);
+      const r = ws.createArchive(p, paths, a.name || "archive");
+      sink.emit({ t: "file", part: { type: "file", path: r.rel, name: r.rel.split("/").pop()!, size: r.size, projectId: p.id } });
+      sink.emit({ t: "fs", path: r.rel });
+      return { output: `Created ${r.rel} (${r.entries} entries, ${Math.round(r.size / 1024)} KB). The user can download it from the chat.`, summary: `${r.entries} files · ${Math.round(r.size / 1024)} KB` };
+    }
+    case "extract_archive": {
+      const p = needProject();
+      const files = await ws.extractArchive(p, need(a, "path"), a.dest || ".");
+      sink.emit({ t: "fs" });
+      return { output: `Extracted ${files.length} files:\n${files.slice(0, 80).join("\n")}`, summary: `${files.length} files` };
+    }
+    case "publish_site": {
+      const p = needProject();
+      const url = ws.publishDir(p, a.dir || ".", ws.slugify(p.name));
+      return { output: `Published → ${url} (relative to this app's origin).`, summary: url };
+    }
+    default:
+      return { output: `Unknown tool '${call.name}'. Available: ${ALL_TOOLS.join(", ")}`, error: true };
+  }
+}
+
+async function runSubAgent(ctx: Ctx, role: string, task: string, parentId: string): Promise<string> {
+  if (ctx.depth >= 2) return "Sub-agents cannot spawn further sub-agents at this depth.";
+  const tools = ROLE_TOOLS[role];
+  const sub: Ctx = { ...ctx, depth: ctx.depth + 1, plan: [] };
+  const log2 = (s: string) => ctx.sink.emit({ t: "tool_up", id: parentId, patch: {}, append: s + "\n" });
+  const system = `${baseSystem({ ...sub, activeSkills: [] }, "agent", tools)}\n\n# SUB-AGENT (${role})\nYou are a focused sub-agent. Complete ONLY the task below with the available tools, then reply with a concise but complete REPORT (findings, file paths, results). Do not ask questions.`;
+  let msgs: LlmMsg[] = [{ role: "user", content: task }];
+  const quietSink: Sink = { text() {}, think() {}, emit: (ev) => { if (ev.t === "tool_up" || ev.t === "fs") ctx.sink.emit(ev); }, flush() {} };
+  sub.sink = quietSink;
+  let last = "";
+  for (let i = 0; i < 40; i++) {
+    msgs = await maybeCompact(sub, system, msgs);
+    const turn = await llmTurn(sub, system, msgs, { tools: true, sink: quietSink, quiet: true });
+    last = turn.text.trim() || last;
+    if (!turn.tool) break;
+    log2(`→ ${turn.tool.name} ${(turn.tool.args.path || turn.tool.args.command || turn.tool.args.query || turn.tool.args.url || "").slice(0, 100)}`);
+    if (!tools.includes(turn.tool.name)) {
+      msgs.push({ role: "assistant", content: turn.full }, { role: "user", content: `<tool_result name="${turn.tool.name}">Tool not permitted for role ${role}. Allowed: ${tools.join(", ")}</tool_result>` });
+      continue;
+    }
+    let res;
+    try {
+      res = await execTool(sub, turn.tool, parentId);
+    } catch (e) {
+      res = { output: "Error: " + errMsg(e), error: true };
+    }
+    msgs.push({ role: "assistant", content: turn.full }, { role: "user", content: `<tool_result name="${turn.tool.name}">\n${trunc(res.output, 8000)}\n</tool_result>` });
+  }
+  return trunc(last || "(sub-agent produced no report)", 9000);
+}
+
+/* ───────────── Main execution ───────────── */
+async function webContext(ctx: Ctx, query: string): Promise<string> {
+  const id = store.uid("t_");
+  ctx.sink.emit({ t: "tool", part: { type: "tool", id, name: "web_search", args: { query }, status: "running" } });
+  const t0 = Date.now();
+  try {
+    const r = await webSearch(query, 6);
+    let ctxText = r.hits.map((h, i) => `[${i + 1}] ${h.title} — ${h.url}\n${h.snippet}`).join("\n\n");
+    const pages: string[] = [];
+    for (const h of r.hits.slice(0, 2)) {
+      try {
+        pages.push(`--- ${h.url} ---\n${(await fetchUrlText(h.url, 3500)).slice(0, 3500)}`);
+      } catch {
+        /* skip */
+      }
+    }
+    ctxText += "\n\n" + pages.join("\n\n");
+    ctx.sink.emit({ t: "tool_up", id, patch: { status: "done", output: r.hits.map((h, i) => `${i + 1}. ${h.title}\n${h.url}`).join("\n") || "No results", summary: `${r.hits.length} results · ${r.engine}`, ms: Date.now() - t0 } });
+    return r.hits.length ? `\n\n[WEB SEARCH RESULTS for "${query}" — use them, cite sources as [n] with URLs]\n${ctxText}` : "";
+  } catch (e) {
+    ctx.sink.emit({ t: "tool_up", id, patch: { status: "error", output: errMsg(e), ms: Date.now() - t0 } });
+    return "";
+  }
+}
+
+async function agentMain(ctx: Ctx) {
+  const { flags, chat, sink } = ctx;
+  const agent = !!flags.agent;
+  const lastIdx = chat.messages.length - 1; // assistant placeholder index
+  const lastUser = chat.messages[lastIdx - 1];
+  const userText = lastUser.parts.map((p) => (p.type === "text" ? p.text : "")).join("\n");
+  if (agent || lastUser.attachments?.length) {
+    try {
+      ctx.project = await ws.ensureChatProject(chat);
+    } catch (e) {
+      // No workspace (cloud deployment): the agent keeps working with the tools
+      // that do not need files on disk.
+      log("warn", "runner", "No workspace available — running without file and terminal tools", errMsg(e));
+    }
+  }
+  if (ctx.project) ctx.run.projectId = ctx.project.id;
+  if (ctx.project) sink.emit({ t: "fs" });
+  if (agent) {
+    sink.emit({ t: "status", text: "Connecting MCP servers…" });
+    ctx.mcpText = await Promise.race([mcpCatalogText(), sleep(45000).then(() => "")]).catch(() => "");
+  }
+  const tools = agent ? ALL_TOOLS.filter((t) => ctx.project || !WORKSPACE_TOOLS.has(t)) : [];
+  const system = baseSystem(ctx, agent ? "agent" : "chat", tools) + (agent && !ctx.project ? "\n\n# NO WORKSPACE\nThis deployment has no local file system, so you cannot read or write files and cannot run commands. Say so plainly when a task needs them, and complete everything else with the tools you have." : "");
+  let msgs = buildHistory(ctx, lastIdx, agent);
+  if (!msgs.length || msgs[msgs.length - 1].role !== "user") msgs.push({ role: "user", content: "Continue." });
+  if (flags.web && !agent && ctx.settings.searchEnabled) {
+    const extra = await webContext(ctx, userText.replace(/^\/\S+\s*/, "").slice(0, 300) || userText);
+    if (extra) {
+      const m = msgs[msgs.length - 1];
+      if (typeof m.content === "string") m.content += extra;
+      else m.content.push({ type: "text", text: extra });
+    }
+  }
+  const maxIter = ctx.settings.maxIterations;
+  let nudges = 0;
+  for (let iter = 0; iter < maxIter; iter++) {
+    if (ctx.signal.aborted) throw new Error("aborted");
+    msgs = await maybeCompact(ctx, system, msgs);
+    const turn = await llmTurn(ctx, system, msgs, {
+      tools: agent,
+      sink,
+      onToolOpen: (name) => {
+        const id = store.uid("t_");
+        sink.emit({ t: "tool", part: { type: "tool", id, name, args: {}, status: "running" } });
+        return id;
+      },
+      onToolProgress: (id, chars, tail) => sink.emit({ t: "tool_up", id, patch: { meta: { streamed: chars, tail } } }),
+    });
+    if (!turn.tool) {
+      if (turn.toolId) sink.emit({ t: "tool_up", id: turn.toolId, patch: { status: "error", output: "The tool call was cut off and never closed." } });
+      if (agent && turn.unclosed && iter < maxIter - 1) {
+        msgs.push({ role: "assistant", content: turn.full }, { role: "user", content: "Your last tool call was incomplete (missing </tool>). Re-send the complete tool call, splitting very large files into smaller ones if needed." });
+        continue;
+      }
+      const pending = ctx.plan.filter((p) => p.status !== "done");
+      if (agent && pending.length && nudges < 5 && iter < maxIter - 1) {
+        nudges++;
+        sink.emit({ t: "status", text: `Plan still has ${pending.length} unfinished item(s) — continuing…` });
+        msgs.push({ role: "assistant", content: turn.full || "…" }, { role: "user", content: `The plan still has unfinished items:\n${pending.map((p) => `- ${p.text}`).join("\n")}\nContinue working through them with tools (update_plan as you go). If an item is truly impossible, mark it done with an explanation, then give your final summary.` });
+        continue;
+      }
+      if (!agent) await autosaveBlocks(ctx, turn.text);
+      break;
+    }
+    const tc = turn.tool;
+    const id = turn.toolId || store.uid("t_");
+    if (!turn.toolId) sink.emit({ t: "tool", part: { type: "tool", id, name: tc.name, args: {}, status: "running" } });
+    const display: Record<string, string> = {};
+    for (const [k, v] of Object.entries(tc.args)) display[k] = v.length > 150000 ? v.slice(0, 150000) : v;
+    sink.emit({ t: "tool_up", id, patch: { args: display, meta: { tail: null, streamed: null } } });
+    const t0 = Date.now();
+    let res: { output: string; summary?: string; error?: boolean };
+    try {
+      res = await execTool(ctx, tc, id);
+    } catch (e) {
+      if (ctx.signal.aborted) throw e;
+      res = { output: "Error: " + errMsg(e), error: true, summary: errMsg(e).slice(0, 80) };
+      log("warn", "agent", `Tool ${tc.name} failed`, errMsg(e));
+    }
+    const denied = res.summary === "denied";
+    sink.emit({ t: "tool_up", id, patch: { status: denied ? "denied" : res.error ? "error" : "done", summary: res.summary, ms: Date.now() - t0, ...(tc.name === "run_command" ? {} : { output: trunc(res.output, 30000) }) } });
+    if (tc.name === "run_command" && res.output) sink.emit({ t: "tool_up", id, patch: { output: trunc(res.output.replace(/\x1b\[[0-9;]*m/g, ""), 30000) } });
+    msgs.push({ role: "assistant", content: turn.full }, { role: "user", content: `<tool_result name="${tc.name}">\n${trunc(res.output, 12000)}\n</tool_result>` });
+  }
+}
+
+async function autosaveBlocks(ctx: Ctx, text: string) {
+  const blocks = extractBlocks(text).filter((b) => b.filename);
+  if (!blocks.length) return;
+  const project = ctx.project || (await ws.ensureChatProject(ctx.chat));
+  ctx.project = project;
+  ctx.run.projectId = project.id;
+  for (const b of blocks) {
+    const id = store.uid("t_");
+    const path = b.filename!;
+    const exists = ws.exists(project, path);
+    ctx.sink.emit({ t: "tool", part: { type: "tool", id, name: "save_code_block", args: { path }, status: "running" } });
+    try {
+      if (exists) {
+        const old = ws.readText(project, path, 2_000_000).content;
+        if (old === b.code) {
+          ctx.sink.emit({ t: "tool_up", id, patch: { status: "done", summary: "Already up to date" } });
+          continue;
+        }
+        if (!(await approval(ctx, id, "edit", `Apply updated code to ${path}`, ws.miniDiff(old, b.code)))) {
+          ctx.sink.emit({ t: "tool_up", id, patch: { status: "denied", summary: "Not applied" } });
+          continue;
+        }
+      }
+      ws.writeText(project, path, b.code + "\n");
+      ctx.sink.emit({ t: "fs", path });
+      ctx.sink.emit({ t: "tool_up", id, patch: { status: "done", summary: exists ? "Updated in workspace" : "Saved to workspace" } });
+    } catch (e) {
+      ctx.sink.emit({ t: "tool_up", id, patch: { status: "error", output: errMsg(e) } });
+    }
+  }
+}
+
+/* ───────────── Start ───────────── */
+export interface StartOpts {
+  chatId: string;
+  user?: { text: string; attachments?: Att[] };
+  ref?: string;
+  flags: Flags;
+}
+
+export async function startRun(opts: StartOpts): Promise<Run> {
+  const chat = await store.get<Chat>("chats", opts.chatId);
+  if (!chat) throw new Error("Chat not found");
+  const existing = activeRunForChat(chat.id);
+  if (existing) throw new Error("A run is already active for this chat. Stop it first.");
+  const settings = await store.getSettings();
+  const skills = await listSkills();
+  let activeNames = new Set(chat.activeSkills || []);
+  if (opts.user) {
+    const text = opts.user.text;
+    const sm = /^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+    let skillName: string | undefined;
+    if (sm && skills.some((s) => s.name === sm[1].toLowerCase())) {
+      skillName = sm[1].toLowerCase();
+      if ((sm[2] || "").trim().toLowerCase() === "off" || (sm[2] || "").trim().toLowerCase() === "stop") activeNames.delete(skillName);
+      else if (skills.find((s) => s.name === skillName)?.category === "Style") activeNames.add(skillName);
+    }
+    chat.messages.push({ id: store.uid("m_"), role: "user", parts: [{ type: "text", text }], attachments: opts.user.attachments, createdAt: Date.now(), flags: opts.flags, skill: skillName });
+    if (skillName) {
+      chat.activeSkills = [...activeNames];
+    }
+    if (chat.title === "New chat") chat.title = text.replace(/^\/\S+\s*/, "").replace(/\s+/g, " ").trim().slice(0, 52) || "New chat";
+  }
+  const lastUser = chat.messages[chat.messages.length - 1];
+  if (!lastUser || lastUser.role !== "user") throw new Error("Nothing to respond to");
+  const ref = opts.ref || settings.lastRef || settings.defaultRef || "auto";
+  if (opts.ref && opts.ref !== settings.lastRef) await store.saveSettings({ lastRef: opts.ref });
+  const msg: Msg = { id: store.uid("m_"), role: "assistant", parts: [], createdAt: Date.now(), status: "streaming", flags: opts.flags, model: { ref } };
+  const run: Run = { id: store.uid("run_"), chatId: chat.id, chat, status: "running", events: [], listeners: new Set(), ac: new AbortController(), approvals: new Map(), msg, startedAt: Date.now(), lastPersist: 0, projectId: chat.projectId };
+  msg.runId = run.id;
+  chat.messages.push(msg);
+  chat.updatedAt = Date.now();
+  await store.put("chats", chat.id, chat);
+  runs.set(run.id, run);
+  void execute(run, settings, skills, ref, opts.flags, activeNames, lastUser.skill);
+  return run;
+}
+
+async function execute(run: Run, settings: Settings, skills: Skill[], ref: string, flags: Flags, active: Set<string>, invoked?: string) {
+  const sink = mkSink(run);
+  const activeSkills = skills.filter((s) => s.enabled && (active.has(s.name) || s.name === invoked));
+  let first = null as Awaited<ReturnType<typeof resolveRef>>[number] | null;
+  try {
+    first = (await resolveRef(ref, "chat", true))[0] || null;
+  } catch {
+    /* handled later */
+  }
+  const ctx: Ctx = {
+    run, chat: run.chat, settings, ref, flags, sink, allowAll: false, depth: 0, allSkills: skills, activeSkills, mcpText: "", plan: [], signal: run.ac.signal,
+    vision: first ? first.m.vision !== false : true,
+    ctxWindow: first?.m.contextWindow || settings.contextWindow,
+    compactSlack: 1,
+  };
+  let status: "done" | "error" | "stopped" = "done";
+  let error: string | undefined;
+  try {
+    log("info", "runner", `Run started (${flags.agent ? "agent" : "chat"}) · ${ref}`);
+    await agentMain(ctx);
+  } catch (e) {
+    sink.flush();
+    if (run.ac.signal.aborted) status = "stopped";
+    else {
+      status = "error";
+      error = errMsg(e);
+      log("error", "runner", "Run failed", error);
+    }
+  }
+  sink.flush();
+  // any tool still marked running/pending → resolve
+  for (const p of run.msg.parts) if (p.type === "tool" && (p.status === "running" || p.status === "pending")) sink.emit({ t: "tool_up", id: p.id, patch: { status: status === "stopped" ? "error" : "error", summary: status === "stopped" ? "Stopped" : "Interrupted", meta: { approval: null } } });
+  run.status = status;
+  emit(run, { t: "end", status, error, durationMs: Date.now() - run.startedAt });
+  await persist(run);
+  log(status === "error" ? "error" : "info", "runner", `Run ${status} in ${((Date.now() - run.startedAt) / 1000).toFixed(1)}s`);
+  setTimeout(() => runs.delete(run.id), 30 * 60 * 1000);
+}

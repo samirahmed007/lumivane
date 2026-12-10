@@ -1,0 +1,297 @@
+import { PRESET_PROVIDERS, PRESET_MCP, BUILTIN_SKILLS, RENAMED_BUILTIN_SKILLS, mkModel } from "./catalog";
+import * as store from "./store";
+import { log, errMsg } from "./logbuf";
+import type { Chat, Combo, McpServer, ModelInfo, Provider, Skill, Target } from "./types";
+
+let seeded: Promise<void> | null = null;
+export function seedAll(): Promise<void> {
+  if (!seeded) {
+    seeded = (async () => {
+      const have = new Set((await store.list<Provider>("providers")).map((p) => p.id));
+      let i = 0;
+      for (const p of PRESET_PROVIDERS) {
+        if (!have.has(p.id)) await store.put("providers", p.id, { ...p, order: i });
+        i++;
+      }
+      const mcp = new Set((await store.list<McpServer>("mcp")).map((p) => p.id));
+      for (const m of PRESET_MCP) if (!mcp.has(m.id)) await store.put("mcp", m.id, m);
+      const sk = new Set((await store.list<Skill>("skills")).map((p) => p.id));
+      for (const s of BUILTIN_SKILLS) {
+        if (!sk.has(s.id)) await store.put("skills", s.id, { ...s, createdAt: Date.now() });
+        else {
+          // Keep built-in skill metadata in sync with the shipped catalog, but never overwrite
+          // instructions the user has customised (their own skill stays theirs).
+          const cur = (await store.list<Skill>("skills")).find((x) => x.id === s.id);
+          if (cur && !cur.edited && cur.instructions !== s.instructions)
+            await store.put("skills", s.id, { ...cur, instructions: s.instructions, title: s.title, description: s.description, category: s.category });
+        }
+      }
+      await migrateSkills();
+    })().catch((e) => {
+      seeded = null;
+      throw e;
+    });
+  }
+  return seeded;
+}
+
+/* Built-in records that no longer ship are removed. A renamed one takes a user's customised
+   instructions with it, so nothing they wrote is lost. Runs on every start; it is idempotent. */
+async function retireUnknownBuiltins(): Promise<void> {
+  const ids = new Set(BUILTIN_SKILLS.map((s) => s.id));
+  for (const old of await store.list<Skill>("skills")) {
+    if (old.source !== "builtin" || ids.has(old.id)) continue;
+    const to = RENAMED_BUILTIN_SKILLS[old.id];
+    await store.del("skills", old.id);
+    if (to && old.edited) await store.put("skills", to, { ...old, id: to, name: to.slice(3), edited: true });
+  }
+}
+
+/* Data fixes that must run exactly once per data directory. */
+async function migrateSkills(): Promise<void> {
+  await retireUnknownBuiltins();
+  const key = "skills-caveman-renamed";
+  const done = await store.get<Record<string, boolean>>("settings", "migrations");
+  if (done?.[key]) return;
+  // Chats that still had the retired built-in active follow the rename — unless the user has
+  // already added a skill with the old name, which is theirs and stays active as it is.
+  if (!(await store.list<Skill>("skills")).some((s) => s.name === "caveman")) {
+    for (const ch of await store.list<Chat>("chats")) {
+      if (!ch.activeSkills?.includes("caveman")) continue;
+      await store.put("chats", ch.id, { ...ch, activeSkills: ch.activeSkills.map((n) => (n === "caveman" ? "blunt" : n)) });
+    }
+  }
+  await store.put("settings", "migrations", { ...done, [key]: true });
+}
+
+export async function listProviders(): Promise<Provider[]> {
+  await seedAll();
+  const all = await store.list<Provider>("providers");
+  return all.sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999) || a.name.localeCompare(b.name));
+}
+
+export async function getProvider(id: string): Promise<Provider | null> {
+  await seedAll();
+  return store.get<Provider>("providers", id);
+}
+
+export async function saveProvider(p: Provider) {
+  await store.put("providers", p.id, p);
+  return p;
+}
+
+export function usable(p: Provider) {
+  return p.enabled && (!p.requiresKey || !!p.apiKey);
+}
+
+export async function listCombos(): Promise<Combo[]> {
+  const c = await store.list<Combo>("combos");
+  return c.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export function refOf(t: Target) {
+  return `${t.providerId}::${t.modelId}`;
+}
+export function parseRef(ref: string): Target | null {
+  const i = ref.indexOf("::");
+  if (i < 0) return null;
+  return { providerId: ref.slice(0, i), modelId: ref.slice(i + 2) };
+}
+
+/* ───────────── HTTP helpers ───────────── */
+export function resolveUrl(p: Provider, path: string) {
+  if (/^https?:\/\//.test(path)) return path;
+  const base = p.baseUrl.replace(/\/+$/, "");
+  return base + (path.startsWith("/") || !path ? path : "/" + path);
+}
+
+export function authHeaders(p: Provider): Record<string, string> {
+  const h: Record<string, string> = { "content-type": "application/json", ...(p.headers || {}) };
+  const name = p.authHeader || "Authorization";
+  if (p.apiKey) h[name] = (p.authPrefix ?? "Bearer ") + p.apiKey;
+  else if (p.keyOptional) h[name] = "Bearer unused";
+  return h;
+}
+
+export class UpstreamError extends Error {
+  status: number;
+  body: string;
+  retryable: boolean;
+  constructor(status: number, body: string, msg?: string) {
+    super(msg || `HTTP ${status}: ${body.slice(0, 300)}`);
+    this.status = status;
+    this.body = body;
+    this.retryable = status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
+  }
+}
+
+export async function jsonFetch(url: string, init: RequestInit & { timeoutMs?: number } = {}) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(new Error("timeout")), init.timeoutMs ?? 30000);
+  try {
+    const res = await fetch(url, { ...init, signal: ac.signal });
+    const text = await res.text();
+    let json: unknown = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* not json */
+    }
+    return { res, text, json };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/* ───────────── Models ───────────── */
+export async function fetchModels(p: Provider): Promise<ModelInfo[]> {
+  const existing = new Map(p.models.map((m) => [m.id, m]));
+  const out: ModelInfo[] = [];
+  const push = (id: string, raw?: Record<string, unknown>, force?: Partial<ModelInfo>) => {
+    if (!id || out.some((m) => m.id === id)) return;
+    const prev = existing.get(id);
+    const base = mkModel(id, raw);
+    out.push({ ...base, ...(force || {}), ...(prev ? { enabled: prev.enabled, singleAttempt: prev.singleAttempt, tested: prev.tested, custom: prev.custom, contextWindow: prev.contextWindow ?? base.contextWindow, maxOutput: prev.maxOutput } : {}) });
+  };
+  if (p.endpoints.models) {
+    const { res, json, text } = await jsonFetch(resolveUrl(p, p.endpoints.models), { headers: authHeaders(p), timeoutMs: 25000 });
+    if (!res.ok) throw new UpstreamError(res.status, text);
+    const j = json as Record<string, unknown> | unknown[] | null;
+    const arr: unknown[] = Array.isArray(j) ? j : Array.isArray((j as Record<string, unknown>)?.data) ? ((j as Record<string, unknown>).data as unknown[]) : Array.isArray((j as Record<string, unknown>)?.models) ? ((j as Record<string, unknown>).models as unknown[]) : [];
+    for (const it of arr) {
+      if (typeof it === "string") push(it);
+      else if (it && typeof it === "object") {
+        const o = it as Record<string, unknown>;
+        const id = String(o.id || o.name || o.model || "");
+        const force: Partial<ModelInfo> = {};
+        if (p.modelsKind === "pollinations") {
+          if (Array.isArray(o.output_modalities) && (o.output_modalities as string[]).includes("image")) force.kinds = ["image"];
+          force.tools = !!o.tools;
+          force.vision = !!o.vision;
+          force.reasoning = !!o.reasoning;
+        }
+        push(id, o, force);
+      }
+    }
+  }
+  if (p.id === "pollinations") {
+    try {
+      const { json } = await jsonFetch("https://image.pollinations.ai/models", { timeoutMs: 15000 });
+      if (Array.isArray(json)) for (const n of json) push(String(n), undefined, { kinds: ["image"], vision: false, reasoning: false, tools: false });
+    } catch {
+      /* optional */
+    }
+  }
+  // keep custom + seeded ones that the endpoint didn't return
+  for (const m of p.models) if (!out.some((x) => x.id === m.id) && (m.custom || !p.endpoints.models)) out.push(m);
+  if (!out.length) for (const m of p.models) out.push(m);
+  const big = out.length > 60;
+  for (const m of out) {
+    if (!existing.has(m.id)) m.enabled = big ? /:free$/.test(m.id) || m.id === p.defaultModel : true;
+  }
+  return out;
+}
+
+/* ───────────── Capability test ───────────── */
+const PNG_RED = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGP8z8CABzCNKgAAGQMBAJS0gXwAAAAASUVORK5CYII=";
+
+export async function testChatModel(p: Provider, m: ModelInfo): Promise<ModelInfo> {
+  const t0 = Date.now();
+  const url = resolveUrl(p, p.endpoints.chat);
+  const base = { ...(p.extraBody || {}), model: m.id };
+  const post = (body: Record<string, unknown>, timeoutMs = 45000) => jsonFetch(url, { method: "POST", headers: authHeaders(p), body: JSON.stringify({ ...base, ...body }), timeoutMs });
+  const res: NonNullable<ModelInfo["tested"]> = { at: Date.now() };
+  try {
+    const r = await post({ messages: [{ role: "user", content: "Reply with exactly the word: OK" }], max_tokens: 64 });
+    res.latency = Date.now() - t0;
+    if (!r.res.ok) throw new UpstreamError(r.res.status, r.text);
+    const msg = ((r.json as Record<string, unknown>)?.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
+    res.chat = !!(msg && (msg.content || msg.reasoning_content || msg.reasoning || msg.tool_calls));
+    if (msg && (msg.reasoning_content || msg.reasoning)) res.reasoning = true;
+    if (!res.chat) res.error = "Empty response";
+  } catch (e) {
+    res.chat = false;
+    res.error = errMsg(e).slice(0, 400);
+    return { ...m, tested: res };
+  }
+  try {
+    const r = await post({ stream: true, messages: [{ role: "user", content: "Say hi" }], max_tokens: 32 }, 45000);
+    res.stream = r.res.ok && /data:/.test(r.text);
+  } catch {
+    res.stream = false;
+  }
+  try {
+    const r = await post({
+      messages: [{ role: "user", content: "What is the weather in Paris? You must call the get_weather tool." }],
+      tools: [{ type: "function", function: { name: "get_weather", description: "Get weather", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }],
+      tool_choice: "auto",
+      max_tokens: 128,
+    });
+    const msg = ((r.json as Record<string, unknown>)?.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
+    res.tools = r.res.ok && Array.isArray(msg?.tool_calls) && (msg!.tool_calls as unknown[]).length > 0;
+  } catch {
+    res.tools = false;
+  }
+  try {
+    const r = await post({ messages: [{ role: "user", content: [{ type: "text", text: "What color is this image? One word." }, { type: "image_url", image_url: { url: PNG_RED } }] }], max_tokens: 32 });
+    res.vision = r.res.ok;
+  } catch {
+    res.vision = false;
+  }
+  res.note = "Agent mode uses a text tool protocol, so it works even when native tool calling is unsupported.";
+  return { ...m, tools: res.tools ?? m.tools, vision: res.vision ?? m.vision, reasoning: res.reasoning || m.reasoning, tested: res };
+}
+
+/* ───────────── Endpoint auto-detect ───────────── */
+export async function detectEndpoints(p: Provider) {
+  const findings: string[] = [];
+  const ep = { ...p.endpoints };
+  const base = p.baseUrl.replace(/\/+$/, "");
+  const model = p.models.find((m) => m.kinds.includes("chat"))?.id || "test";
+  const hdr = authHeaders(p);
+  const probe = async (path: string, method: "GET" | "POST", body?: unknown) => {
+    try {
+      const r = await jsonFetch(base + path, { method, headers: hdr, body: body ? JSON.stringify(body) : undefined, timeoutMs: 15000 });
+      return r;
+    } catch {
+      return null;
+    }
+  };
+  for (const path of ["/models", "/v1/models"]) {
+    const r = await probe(path, "GET");
+    if (r?.res.ok && r.json) {
+      ep.models = path;
+      findings.push(`models: ${path} ✓`);
+      break;
+    }
+  }
+  for (const path of ["/chat/completions", "/v1/chat/completions"]) {
+    const r = await probe(path, "POST", { model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 });
+    if (r && r.res.status !== 404 && r.res.status !== 405) {
+      ep.chat = path;
+      findings.push(`chat: ${path} ✓ (HTTP ${r.res.status})`);
+      break;
+    }
+  }
+  for (const path of ["/images/generations", "/v1/images/generations"]) {
+    const r = await probe(path, "POST", { model, prompt: "x", n: 1 });
+    if (r && r.res.status !== 404 && r.res.status !== 405) {
+      ep.image = path;
+      ep.imageEdit = path.replace("generations", "edits");
+      findings.push(`image: ${path} ✓ (HTTP ${r.res.status})`);
+      break;
+    }
+  }
+  for (const path of ["/videos", "/v1/videos", "/video/generations", "/videos/generations"]) {
+    const r = await probe(path, "POST", { model, prompt: "x" });
+    if (r && r.res.status !== 404 && r.res.status !== 405) {
+      ep.video = path;
+      ep.videoStatus = path + "/{id}";
+      findings.push(`video: ${path} ✓ (HTTP ${r.res.status})`);
+      break;
+    }
+  }
+  if (!findings.length) findings.push("No endpoints responded. Check the base URL / API key.");
+  log("info", "providers", `Endpoint detection for ${p.name}`, findings.join("\n"));
+  return { endpoints: ep, findings };
+}

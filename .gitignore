@@ -1,0 +1,35 @@
+# dependencies and build output
+node_modules/
+.next/
+.next-prod/
+.zcode-site/
+out/
+build/
+
+# desktop build output
+desktop/node_modules/
+desktop/dist/
+desktop/app/
+
+# local data (settings, chats, providers, generated media)
+db/store/
+.data/
+
+# test artefacts
+scripts/shots/
+scripts/media/*.png
+scripts/media/*.mp4
+scripts/media/*.jsonl
+scripts/media/*.log
+
+# secrets and local configuration
+.env
+.env*.local
+.vercel/
+
+# logs
+*.log
+
+# typescript build info
+tsconfig.tsbuildinfo
+*.tsbuildinfo

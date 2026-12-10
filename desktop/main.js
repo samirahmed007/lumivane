@@ -1,0 +1,163 @@
+/**
+ * Lumivane Desktop — Electron shell with system-tray support.
+ *
+ *  • Starts the Lumivane server (the bundled Next.js standalone build) in the background.
+ *  • Closing the window hides it to the system tray — the server keeps running.
+ *  • Tray menu: Open Lumivane · Open in browser · Start with system · Quit (stops the server completely).
+ *
+ * Usage (from the project root, after `npm run build`):
+ *   cd desktop && npm install && npm start
+ * Usage (packaged app): the app folder next to this file holds the standalone server.
+ * Environment:
+ *   LUMIVANE_URL   use an already running server instead of spawning one (e.g. http://localhost:3000)
+ *   LUMIVANE_PORT  port for the spawned server (default 3217)
+ */
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell } = require("electron");
+const { spawn } = require("node:child_process");
+const path = require("node:path");
+const fs = require("node:fs");
+const http = require("node:http");
+
+const PORT = process.env.LUMIVANE_PORT || "3217";
+const EXTERNAL = process.env.LUMIVANE_URL;
+const URL_ = EXTERNAL || `http://127.0.0.1:${PORT}`;
+// In the packaged app the Next.js standalone server sits in the resources folder.
+const PACKAGED = app.isPackaged;
+const SERVER_ROOT = PACKAGED ? path.join(process.resourcesPath, "server") : path.join(__dirname, "server");
+const SERVER_ENTRY = path.join(SERVER_ROOT, "server.js");
+// Development: the repository root, where `next start` is used instead of the standalone build.
+const DEV_ROOT = path.resolve(__dirname, "..");
+// The data folder (settings, chats, generated media) stays with the user, so it
+// survives an update of the app.
+const DATA_DIR = process.env.LUMIVANE_DATA || path.join(app.getPath("userData"), "lumivane");
+const WORKSPACE_DIR = process.env.WORKSPACE_DIR || path.join(app.getPath("userData"), "workspace");
+
+let win = null;
+let tray = null;
+let server = null;
+let quitting = false;
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+app.on("second-instance", () => showWindow());
+
+function waitForServer(retries = 120) {
+  return new Promise((resolve, reject) => {
+    const tryOnce = (n) => {
+      http
+        .get(URL_ + "/api/health", (res) => {
+          res.resume();
+          if (res.statusCode === 200) resolve();
+          else if (n > 0) setTimeout(() => tryOnce(n - 1), 1000);
+          else reject(new Error("server did not become healthy"));
+        })
+        .on("error", () => (n > 0 ? setTimeout(() => tryOnce(n - 1), 1000) : reject(new Error("server not reachable"))));
+    };
+    tryOnce(retries);
+  });
+}
+
+function startServer() {
+  if (EXTERNAL) return;
+  // The supervisor (server.js) launches the app and stops it when this process dies.
+  const standalone = fs.existsSync(SERVER_ENTRY);
+  server = spawn(process.execPath, [path.join(__dirname, "server.js"), standalone ? SERVER_ROOT : DEV_ROOT, PORT, String(process.pid), standalone ? "standalone" : "dev"], {
+    cwd: standalone ? SERVER_ROOT : DEV_ROOT,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", NODE_ENV: "production", PORT, LUMIVANE_DATA: DATA_DIR, WORKSPACE_DIR },
+    stdio: "inherit",
+  });
+  server.on("exit", () => {
+    server = null;
+    if (!quitting) console.error("[lumivane] server exited");
+  });
+}
+
+function stopServer() {
+  if (server) {
+    try {
+      server.kill();
+    } catch {
+      /* already gone */
+    }
+    server = null;
+  }
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1360,
+    height: 880,
+    minWidth: 420,
+    minHeight: 560,
+    backgroundColor: "#090a0f",
+    title: "Lumivane",
+    icon: path.join(__dirname, "assets", "icon.png"),
+    autoHideMenuBar: true,
+    webPreferences: { contextIsolation: true, sandbox: true },
+  });
+  win.loadURL(URL_ + "/playground");
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url);
+    return { action: "deny" };
+  });
+  // Close → hide to tray (server keeps running).
+  win.on("close", (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+}
+
+function showWindow() {
+  if (!win) createWindow();
+  win.show();
+  win.focus();
+}
+
+function quitAll() {
+  quitting = true;
+  stopServer();
+  if (tray) tray.destroy();
+  app.quit();
+}
+
+function createTray() {
+  const icon = nativeImage.createFromPath(path.join(__dirname, "assets", "tray.png"));
+  tray = new Tray(icon);
+  tray.setToolTip("Lumivane — running in the background");
+  const menu = Menu.buildFromTemplate([
+    { label: "Open Lumivane", click: showWindow },
+    { label: "Open in browser", click: () => shell.openExternal(URL_) },
+    { type: "separator" },
+    {
+      label: "Start with system",
+      type: "checkbox",
+      checked: app.getLoginItemSettings().openAtLogin,
+      click: (m) => app.setLoginItemSettings({ openAtLogin: m.checked }),
+    },
+    { type: "separator" },
+    { label: "Quit Lumivane (stop server)", click: quitAll },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on("click", showWindow);
+  tray.on("double-click", showWindow);
+}
+
+app.whenReady().then(async () => {
+  startServer();
+  createTray();
+  try {
+    await waitForServer();
+  } catch (e) {
+    console.error("[lumivane]", e.message);
+  }
+  createWindow();
+});
+
+// Keep running in the tray when all windows are closed.
+app.on("window-all-closed", () => {});
+app.on("before-quit", () => {
+  quitting = true;
+  stopServer();
+});

@@ -1,0 +1,190 @@
+import fs from "node:fs";
+import path from "node:path";
+import { MEDIA_DIR, ensureDirs, mimeOf, serveFile } from "./paths";
+import { log, errMsg } from "./logbuf";
+
+/**
+ * Media storage.
+ *
+ * Lumivane keeps every generated asset (image, clip) in one place. Where that
+ * place is depends on where the app runs:
+ *
+ *   • "fs"   — the file lives in the data folder on disk. Used by the desktop
+ *              app and by self-hosted installations.
+ *   • "blob" — the file lives in Vercel Blob. Used by the cloud deployment,
+ *              where the file system of a serverless function is ephemeral.
+ *
+ * The driver is chosen automatically: a Blob token in the environment means
+ * "blob", otherwise "fs". LUMIVANE_MEDIA_STORE ("fs" | "blob") overrides it,
+ * which is handy for testing.
+ */
+
+export type MediaDriver = "fs" | "blob";
+
+/** The read-write token of the media store (Vercel Blob). */
+export function mediaToken(): string | undefined {
+  return process.env.MEDIA_READ_WRITE_TOKEN || process.env.BLOB_READ_WRITE_TOKEN || undefined;
+}
+
+export function mediaDriver(): MediaDriver {
+  const forced = (process.env.LUMIVANE_MEDIA_STORE || "").toLowerCase();
+  if (forced === "fs" || forced === "file" || forced === "local") return "fs";
+  if (forced === "blob" || forced === "vercel") return "blob";
+  return mediaToken() ? "blob" : "fs";
+}
+
+/** True when the app runs on a platform without a persistent file system. */
+export function isServerless(): boolean {
+  return !!process.env.VERCEL || !!process.env.AWS_LAMBDA_FUNCTION_NAME || !!process.env.FUNCTION_TARGET;
+}
+
+/** Absolute path of a media file on disk (only used by the "fs" driver). */
+export function mediaFilePath(file: string) {
+  return path.join(MEDIA_DIR, path.basename(file));
+}
+
+export interface StoredMedia {
+  /** The file name of the asset (what is stored in the media record). */
+  file: string;
+  /** A permanent public URL (Blob driver) — the app still serves /api/media/file/<id>. */
+  url?: string;
+  /** Size in bytes. */
+  size: number;
+}
+
+/* ───────────── Vercel Blob driver ───────────── */
+let blobMod: typeof import("@vercel/blob") | null = null;
+async function blobs() {
+  if (!blobMod) blobMod = await import("@vercel/blob");
+  return blobMod;
+}
+
+/** Pathname of an asset inside the blob store. */
+function blobPath(file: string) {
+  return `media/${path.basename(file)}`;
+}
+
+async function blobPut(name: string, buf: Buffer, mime: string): Promise<StoredMedia> {
+  const { put } = await blobs();
+  const token = mediaToken();
+  const res = await put(blobPath(name), buf, {
+    access: "public",
+    contentType: mime,
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    cacheControlMaxAge: 60 * 60 * 24 * 30,
+    token,
+  });
+  return { file: name, url: res.url, size: buf.length };
+}
+
+async function blobGet(file: string): Promise<{ buf: Buffer; mime: string } | null> {
+  const { get } = await blobs();
+  const token = mediaToken();
+  const res = await get(blobPath(file), { access: "public", token });
+  if (!res || res.statusCode !== 200 || !res.stream) return null;
+  const buf = Buffer.from(await new Response(res.stream).arrayBuffer());
+  return { buf, mime: res.blob.contentType || mimeOf(file) };
+}
+
+async function blobDel(file: string): Promise<void> {
+  const { del } = await blobs();
+  const token = mediaToken();
+  await del(blobPath(file), { token }).catch((e) => log("warn", "media", `Could not delete blob ${file}`, errMsg(e)));
+}
+
+/* ───────────── Public API ───────────── */
+
+/** Store an asset and return where it lives. */
+export async function storeMedia(name: string, buf: Buffer, mime: string): Promise<StoredMedia> {
+  if (mediaDriver() === "blob") {
+    try {
+      return await blobPut(name, buf, mime);
+    } catch (e) {
+      log("error", "media", `Blob upload failed for ${name}`, errMsg(e));
+      throw new Error(`Could not store the file: ${errMsg(e).slice(0, 200)}`);
+    }
+  }
+  ensureDirs();
+  fs.writeFileSync(mediaFilePath(name), buf);
+  return { file: name, size: buf.length };
+}
+
+/** Read an asset back (used by the zip export and the gateway). */
+export async function readMedia(file: string): Promise<{ buf: Buffer; mime: string } | null> {
+  if (mediaDriver() === "blob") {
+    try {
+      return await blobGet(file);
+    } catch (e) {
+      log("warn", "media", `Could not read blob ${file}`, errMsg(e));
+      return null;
+    }
+  }
+  try {
+    const abs = mediaFilePath(file);
+    if (!fs.existsSync(/*turbopackIgnore: true*/ abs)) return null;
+    return { buf: fs.readFileSync(/*turbopackIgnore: true*/ abs), mime: mimeOf(file) };
+  } catch {
+    return null;
+  }
+}
+
+/** Remove an asset. Missing files are not an error. */
+export async function removeMedia(file: string): Promise<void> {
+  if (mediaDriver() === "blob") return blobDel(file);
+  try {
+    fs.rmSync(mediaFilePath(file), { force: true });
+  } catch {
+    /* already gone */
+  }
+}
+
+/** How a media file is delivered to the browser. */
+export interface MediaSource {
+  file?: string;
+  url?: string;
+  mime?: string;
+  size?: number;
+}
+
+/**
+ * Serve an asset.
+ *
+ * Small files are streamed through the app (same origin, works with the access
+ * code). Big files (videos) are handed to the CDN with a redirect: a serverless
+ * function cannot push more than a few megabytes through its response.
+ */
+export async function serveMedia(src: MediaSource, req: Request, download = false): Promise<Response> {
+  if (!src.file && !src.url) return new Response("Not found", { status: 404 });
+  const mime = src.mime || mimeOf(src.file || "");
+  if (mediaDriver() === "blob") {
+    const size = src.size ?? 0;
+    if (src.url && size > 4_000_000) {
+      const h = new Headers({ "content-type": mime, "cache-control": "public, max-age=3600" });
+      if (download) h.set("x-lumivane-download", "1");
+      return new Response(null, { status: 302, headers: { location: src.url, ...Object.fromEntries(h.entries()) } });
+    }
+    const { get } = await blobs();
+    const res = await get(blobPath(src.file || ""), { access: "public", token: mediaToken() });
+    if (!res || res.statusCode !== 200 || !res.stream) return new Response("Not found", { status: 404 });
+    const headers: Record<string, string> = { "content-type": res.blob.contentType || mime, "accept-ranges": "bytes", "cache-control": "public, max-age=3600" };
+    if (download) headers["content-disposition"] = `attachment; filename="${path.basename(src.file || "media")}"`;
+    const range = req.headers.get("range");
+    if (range) {
+      const m = /bytes=(\d*)-(\d*)/.exec(range);
+      const start = m?.[1] ? parseInt(m[1]) : 0;
+      const end = m?.[2] ? Math.min(parseInt(m[2]), res.blob.size - 1) : res.blob.size - 1;
+      if (start <= end && start < res.blob.size) {
+        const ranged = await fetch(res.blob.downloadUrl || src.url!, { headers: { range: `bytes=${start}-${end}` } });
+        const h = new Headers({ "content-type": mime, "content-length": String(end - start + 1), "content-range": `bytes ${start}-${end}/${res.blob.size}`, "accept-ranges": "bytes" });
+        if (download) h.set("content-disposition", `attachment; filename="${path.basename(src.file || "media")}"`);
+        return new Response(ranged.body, { status: 206, headers: h });
+      }
+    }
+    return new Response(res.stream, { headers });
+  }
+  const abs = mediaFilePath(src.file || "");
+  const extra: Record<string, string> = {};
+  if (download) extra["content-disposition"] = `attachment; filename="${path.basename(src.file || "media")}"`;
+  return serveFile(abs, req, extra);
+}
