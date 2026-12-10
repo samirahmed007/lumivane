@@ -251,6 +251,17 @@ export default function Studio() {
   }, [full]);
 
   const openFull = (it: MediaItem) => setFull(it);
+  /* Download an asset: the server sends it as an attachment with a readable name. */
+  const downloadItem = useCallback((it: MediaItem) => {
+    if (!it.file) return;
+    const a = document.createElement("a");
+    a.href = `/api/media/file/${it.id}?download=1`;
+    a.download = `${(it.prompt || it.file || it.id).replace(/[^\w.-]+/g, "-").slice(0, 48)}-${it.id}${it.file.match(/\.[a-z0-9]+$/i)?.[0] || ""}`;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }, []);
   const toggleNativeFull = async () => {
     const el = fsRef.current;
     if (!el) return;
@@ -783,7 +794,7 @@ export default function Studio() {
             )}
             <div className="flex flex-wrap gap-1.5 mt-2.5">
               {cur.status === "done" && cur.file && <button type="button" className="btn btn-sm" title="Show this asset full screen" onClick={() => openFull(cur)}><Maximize2 className="size-3.5" /> Full screen</button>}
-              {cur.status === "done" && <a className="btn btn-sm" href={`/api/media/file/${cur.id}?download=1`}><Download className="size-3.5" /> Download</a>}
+              {cur.status === "done" && cur.file && <button type="button" className="btn btn-sm" title="Download this asset" onClick={() => downloadItem(cur)}><Download className="size-3.5" /> Download</button>}
               <button type="button" className="btn btn-sm" onClick={() => { setPrompt(cur.prompt); setNeg(cur.negative || ""); setMode(cur.kind); }}><Repeat2 className="size-3.5" /> Reuse prompt</button>
               {cur.kind === "image" && cur.status === "done" && (
                 <>
@@ -837,6 +848,18 @@ export default function Studio() {
             <span className="absolute left-1.5 top-1.5 size-5 rounded-md bg-black/60 grid place-items-center text-[#fff] pointer-events-none">{it.kind === "video" ? <Film className="size-3" /> : <ImageIcon className="size-3" />}</span>
             {it.extendedFrom && <span className="absolute left-8 top-1.5 size-5 rounded-md bg-emerald-500/85 grid place-items-center text-[#fff] pointer-events-none" title="Extension of an earlier clip"><FastForward className="size-3" /></span>}
             {it.favorite && <Heart className="absolute right-1.5 bottom-1.5 size-3.5 fill-rose-400 text-rose-400 pointer-events-none drop-shadow" />}
+            {/* download straight from the history */}
+            {it.status === "done" && it.file && (
+              <button
+                type="button"
+                aria-label={`Download: ${it.prompt}`}
+                title="Download this creation"
+                onClick={(e) => { e.stopPropagation(); downloadItem(it); }}
+                className="absolute right-1.5 top-9 size-6 rounded-lg grid place-items-center text-[#fff] transition bg-black/65 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-violet-500"
+              >
+                <Download className="size-3.5" />
+              </button>
+            )}
             {/* deleting straight from the history: the first click arms it, the second one removes it */}
             <button
               type="button"
@@ -872,6 +895,7 @@ export default function Studio() {
           <div className="flex items-center gap-2 p-3 sm:px-4 shrink-0">
             <span className="text-xs text-white/75 truncate flex-1 min-w-0">{full.prompt}</span>
             <span className="badge badge-acc hidden sm:inline-flex">{full.kind === "video" ? "Video" : "Image"}</span>
+            {full.file && <button type="button" className="btn btn-sm btn-icon" title="Download this asset" aria-label="Download this asset" onClick={() => downloadItem(full)}><Download className="size-3.5" /></button>}
             <button type="button" className="btn btn-sm btn-icon" title={nativeFs ? "Leave the browser full screen" : "Use the browser full screen"} aria-label={nativeFs ? "Leave the browser full screen" : "Use the browser full screen"} onClick={() => void toggleNativeFull()}>{nativeFs ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}</button>
             <button type="button" className="btn btn-sm btn-icon" title="Close the full screen preview" aria-label="Close the full screen preview" onClick={() => setFull(null)}><X className="size-3.5" /></button>
           </div>

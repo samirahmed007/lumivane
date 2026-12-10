@@ -52,7 +52,7 @@ No account, no cloud dependency, no key required to try it: the catalogue ships 
 - Image generation with aspect ratios, styles, quality, seeds, negative prompts and reference images.
 - Video generation with duration, resolution, image‑to‑video and **continuation from the last frame** (a parent/child chain that plays back as one sequence).
 - Background queue: multi‑image batches render one after another, paced for free tiers, and survive a page reload.
-- History with search, filters, favourites, A/B compare, 4‑up variations, **delete directly on the thumbnail**, **full‑screen preview** and a zip export of everything.
+- History with search, filters, favourites, A/B compare, 4‑up variations, **delete directly on the thumbnail**, **download directly from the thumbnail**, **full‑screen preview with its own download button** and a zip export of everything. Downloads arrive with a readable name (the prompt), not an internal id.
 - Works with keyless providers out of the box (e.g. Pollinations) — no API key needed for a first image.
 
 ### 🔌 Gateway (`/v1`)
@@ -133,7 +133,7 @@ bash scripts/desktop/build.sh
 
 | Windows | macOS | Linux |
 |---|---|---|
-| `desktop/dist/Lumivane-2.5.0-Setup.exe` | `desktop/dist/Lumivane-2.5.0.dmg` | `desktop/dist/Lumivane-2.5.0.AppImage` |
+| `desktop/dist/Lumivane-2.6.0-Setup.exe` | `desktop/dist/Lumivane-2.6.0.dmg` | `desktop/dist/Lumivane-2.6.0.AppImage` |
 
 The desktop app keeps its data (settings, chats, keys, generated media, workspaces) in the user profile, so updating the app never loses anything.
 

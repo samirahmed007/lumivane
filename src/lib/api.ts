@@ -10,7 +10,7 @@ import { cleanName, importSkillsFromUrl, listSkills, nameTaken } from "./skills"
 import { activeRunForChat, approveTool, getRun, startRun, stopRun, subscribe } from "./runner";
 import * as ws from "./workspace";
 import { deleteMedia, generateImage, listMedia, submitImageBatch, submitVideo, testImageModel } from "./media";
-import { readMedia, serveMedia, isServerless, mediaDriver } from "./blob";
+import { readMedia, serveMedia, isServerless, mediaDriver, mediaDownloadName } from "./blob";
 import { ensureDirs, mimeOf, PUBLISH_DIR, serveFile, WORKSPACE_ROOT, DATA_DIR } from "./paths";
 import { APP_AUTHOR, APP_NAME, APP_TAGLINE, APP_VERSION, CHANGELOG } from "./version";
 import type { ApiKey, Chat, Combo, McpServer, MediaItem, Msg, Provider, Settings, Skill } from "./types";
@@ -724,7 +724,8 @@ on("GET", "/media/file/:id", async (c) => {
   const it = await store.get<MediaItem>("media", c.p.id.replace(/\.\w+$/, ""));
   if (!it?.file) return J({ error: "not found" }, 404);
   try {
-    return await serveMedia(it, c.req, !!c.url.searchParams.get("download"));
+    const download = !!c.url.searchParams.get("download");
+    return await serveMedia(download ? { ...it, name: mediaDownloadName(it) } : it, c.req, download);
   } catch (e) {
     log("error", "media", `Could not serve ${it.id}`, errMsg(e));
     return J({ error: "the file could not be read" }, 500);

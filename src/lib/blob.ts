@@ -145,6 +145,18 @@ export interface MediaSource {
   url?: string;
   mime?: string;
   size?: number;
+  /** The name the file gets when it is downloaded (defaults to the stored file name). */
+  name?: string;
+}
+
+/**
+ * A readable file name for a download: the prompt as words, plus the id so
+ * two files never collide.
+ */
+export function mediaDownloadName(it: { id?: string; prompt?: string; file?: string }): string {
+  const ext = (it.file || "").match(/\.[a-z0-9]+$/i)?.[0] || ".bin";
+  const words = (it.prompt || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  return `${words || "lumivane"}-${it.id || "asset"}${ext}`;
 }
 
 /**
@@ -157,18 +169,20 @@ export interface MediaSource {
 export async function serveMedia(src: MediaSource, req: Request, download = false): Promise<Response> {
   if (!src.file && !src.url) return new Response("Not found", { status: 404 });
   const mime = src.mime || mimeOf(src.file || "");
+  const name = src.name || path.basename(src.file || "media");
   if (mediaDriver() === "blob") {
     const size = src.size ?? 0;
     if (src.url && size > 4_000_000) {
-      const h = new Headers({ "content-type": mime, "cache-control": "public, max-age=3600" });
-      if (download) h.set("x-lumivane-download", "1");
-      return new Response(null, { status: 302, headers: { location: src.url, ...Object.fromEntries(h.entries()) } });
+      /* Big files go straight to the CDN. "?download=1" makes the browser save it. */
+      const location = download ? `${src.url}${src.url.includes("?") ? "&" : "?"}download=1&filename=${encodeURIComponent(name)}` : src.url;
+      const h = new Headers({ "content-type": mime, "cache-control": "public, max-age=300" });
+      return new Response(null, { status: 302, headers: { location, ...Object.fromEntries(h.entries()) } });
     }
     const { get } = await blobs();
     const res = await get(blobPath(src.file || ""), { access: "public", token: mediaToken() });
     if (!res || res.statusCode !== 200 || !res.stream) return new Response("Not found", { status: 404 });
-    const headers: Record<string, string> = { "content-type": res.blob.contentType || mime, "accept-ranges": "bytes", "cache-control": "public, max-age=3600" };
-    if (download) headers["content-disposition"] = `attachment; filename="${path.basename(src.file || "media")}"`;
+    const headers: Record<string, string> = { "content-type": res.blob.contentType || mime, "accept-ranges": "bytes", "cache-control": "public, max-age=300" };
+    if (download) headers["content-disposition"] = `attachment; filename="${name}"`;
     const range = req.headers.get("range");
     if (range) {
       const m = /bytes=(\d*)-(\d*)/.exec(range);
@@ -177,7 +191,7 @@ export async function serveMedia(src: MediaSource, req: Request, download = fals
       if (start <= end && start < res.blob.size) {
         const ranged = await fetch(res.blob.downloadUrl || src.url!, { headers: { range: `bytes=${start}-${end}` } });
         const h = new Headers({ "content-type": mime, "content-length": String(end - start + 1), "content-range": `bytes ${start}-${end}/${res.blob.size}`, "accept-ranges": "bytes" });
-        if (download) h.set("content-disposition", `attachment; filename="${path.basename(src.file || "media")}"`);
+        if (download) h.set("content-disposition", `attachment; filename="${name}"`);
         return new Response(ranged.body, { status: 206, headers: h });
       }
     }
@@ -185,6 +199,6 @@ export async function serveMedia(src: MediaSource, req: Request, download = fals
   }
   const abs = mediaFilePath(src.file || "");
   const extra: Record<string, string> = {};
-  if (download) extra["content-disposition"] = `attachment; filename="${path.basename(src.file || "media")}"`;
+  if (download) extra["content-disposition"] = `attachment; filename="${name}"`;
   return serveFile(abs, req, extra);
 }

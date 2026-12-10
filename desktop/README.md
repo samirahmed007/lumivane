@@ -21,9 +21,9 @@ next to them and runs **electron‑builder**. The result lands in `desktop/dist`
 
 | Platform | File |
 |---|---|
-| Windows | `Lumivane-2.5.0-Setup.exe` (NSIS installer) |
-| macOS | `Lumivane-2.5.0.dmg` |
-| Linux | `Lumivane-2.5.0.AppImage`, `lumivane-desktop_2.5.0_amd64.deb` |
+| Windows | `Lumivane-2.6.0-Setup.exe` (NSIS installer) |
+| macOS | `Lumivane-2.6.0.dmg` |
+| Linux | `Lumivane-2.6.0.AppImage`, `lumivane-desktop_2.6.0_amd64.deb` |
 
 `bash scripts/desktop/build.sh --dir` builds only the unpacked application (faster, for testing).
 

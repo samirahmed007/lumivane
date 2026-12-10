@@ -1,6 +1,6 @@
 export const APP_NAME = "Lumivane";
 export const APP_TAGLINE = "AI Gateway · Agent Studio · Media Studio";
-export const APP_VERSION = "2.5.0";
+export const APP_VERSION = "2.6.0";
 export const APP_AUTHOR = "Samir Uddin Ahmed";
 
 export interface ChangelogEntry {
@@ -11,6 +11,17 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "2.6.0",
+    date: "2026-12-10",
+    title: "Download any asset · version 2.6 across the project",
+    items: [
+      "Download straight from the history: every finished thumbnail has its own download button next to the delete button (the prompt is shown while the pointer is over it).",
+      "The full-screen preview has a download button as well, so a finished image or clip can be saved while it is shown full screen.",
+      "Downloads now arrive with a readable name — the words of the prompt plus the id, with the right extension — instead of an internal file name. Large files that are served straight from the media store are saved as well instead of opening in a new tab.",
+      "The version number is kept in one place and is used everywhere: the app, the About page, the package, the desktop installer and the documentation.",
+    ],
+  },
   {
     version: "2.5.0",
     date: "2026-12-10",
