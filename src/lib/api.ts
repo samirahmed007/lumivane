@@ -528,7 +528,7 @@ on("DELETE", "/chats/:id", async (c) => {
   }
   await store.del("chats", c.p.id);
   if (cleanup?.removed) {
-    log("info", "workspace", cleanup.kind === "managed" ? `Chat deleted → removed workspace ${cleanup.dir} (${cleanup.files ?? 0} files, ${Math.round((cleanup.bytes ?? 0) / 1024)} KB)${cleanup.killed ? ` and stopped ${cleanup.killed} process(es)` : ""}` : `Chat deleted → unlinked local folder ${cleanup.dir} (your files were kept)${cleanup.killed ? ` and stopped ${cleanup.killed} process(es)` : ""}`);
+    log("info", "workspace", cleanup.kind === "managed" || cleanup.kind === "cloud" ? `Chat deleted → removed workspace ${cleanup.dir} (${cleanup.files ?? 0} files, ${Math.round((cleanup.bytes ?? 0) / 1024)} KB)${cleanup.killed ? ` and stopped ${cleanup.killed} process(es)` : ""}` : `Chat deleted → unlinked local folder ${cleanup.dir} (your files were kept)${cleanup.killed ? ` and stopped ${cleanup.killed} process(es)` : ""}`);
   }
   return { ok: true, cleanup };
 });
