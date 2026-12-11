@@ -44,6 +44,8 @@ mkdir -p "$APP/data"
 echo "==> 3/4  Electron shell"
 cp "$ROOT/desktop/main.js" "$APP/main.js"
 cp "$ROOT/desktop/server.js" "$APP/server.js"
+# The local connector: lets a cloud instance use this computer.
+cp "$ROOT/scripts/bridge.js" "$APP/bridge.js"
 mkdir -p "$APP/assets"
 cp "$ROOT/desktop/assets/"* "$APP/assets/"
 

@@ -175,13 +175,18 @@ export function FolderPicker({ open, onClose, onPick }: { open: boolean; onClose
   const [cur, setCur] = useState("");
   const [data, setData] = useState<{ path: string; parent: string | null; dirs: string[] } | null>(null);
   const [manual, setManual] = useState("");
+  const [err, setErr] = useState("");
   const load = useCallback(async (p?: string) => {
     try {
       const r = await api<{ path: string; parent: string | null; dirs: string[] }>(`/fs/browse${p ? `?path=${encodeURIComponent(p)}` : ""}`);
       setData(r);
       setCur(r.path);
       setManual(r.path);
-    } catch { /* logged */ }
+      setErr("");
+    } catch (e) {
+      setData(null);
+      setErr(String((e as Error)?.message || e));
+    }
   }, []);
   useEffect(() => {
     if (open) void load();
@@ -197,13 +202,23 @@ export function FolderPicker({ open, onClose, onPick }: { open: boolean; onClose
         {data?.parent && <button className="w-full text-left px-3 py-2 rounded-lg hover:bg-white/[.07] text-sm flex items-center gap-2" onClick={() => load(data.parent!)}><ArrowUp className="size-4" /> ..</button>}
         {data?.dirs.map((d) => <button key={d} className="w-full text-left px-3 py-2 rounded-lg hover:bg-white/[.07] text-sm flex items-center gap-2" onClick={() => load(`${data.path}/${d}`.replace("//", "/"))}><Folder className="size-4 text-violet-300" /> {d}</button>)}
         {data && !data.dirs.length && <div className="text-xs text-slate-500 p-3">No sub-folders</div>}
+        {!data && !err && <div className="text-xs text-slate-500 p-3"><Spinner className="size-4" /></div>}
       </div>
+      {err && <div className="text-xs text-amber-300 mt-2 leading-relaxed">{err}</div>}
       <div className="text-xs text-slate-500 mt-2 font-mono break-all">Selected: {cur}</div>
     </Modal>
   );
 }
 
 /* ───────── Workspace ───────── */
+
+/** Where the files of a project live — on this computer, in the cloud or on a connected machine. */
+function where(p: { kind: string; machine?: string }): string {
+  if (p.kind === "local") return "local folder";
+  if (p.kind === "cloud") return "cloud workspace";
+  if (p.machine) return `machine: ${p.machine}`;
+  return "this computer";
+}
 export function Workspace({ projectId, chatId, running, tick, followPath, onClose, onUpload, onLocal, ensureProject }: {
   projectId: string | null;
   chatId: string | null;
@@ -223,7 +238,7 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
   const { onDown: dTerm, active: aTerm } = useResize("y", termH, setTermH, 90, 600, true);
   const [picker, setPicker] = useState(false);
   const [showTree, setShowTree] = useLocal("tree-open", true);
-  const [stats, setStats] = useState<{ files: number; bytes: number; appRoot?: string; hasNodeModules?: boolean; project: { name: string; dir: string; kind: string } } | null>(null);
+  const [stats, setStats] = useState<{ files: number; bytes: number; appRoot?: string; hasNodeModules?: boolean; project: { name: string; dir: string; kind: string; machine?: string } } | null>(null);
   const up = useRef<HTMLInputElement>(null);
 
   /* ── artifacts (project files as first-class deliverables) ── */
@@ -480,7 +495,7 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
         {phone && <button className="btn btn-ghost btn-sm btn-icon" aria-label="Close workspace" title="Close workspace" onClick={onClose}><X className="size-4" /></button>}
         <Tabs value={tab} onChange={setTab} tabs={[{ id: "code", label: <><Code2 className="size-3.5" />Code</> }, { id: "artifacts", label: <><Package className="size-3.5" />Artifacts</> }, { id: "preview", label: <><Globe className="size-3.5" />Preview</> }, { id: "publish", label: <><Rocket className="size-3.5" />Publish</> }]} />
         <div className="flex-1 min-w-0 text-[11px] text-slate-500 truncate text-right hidden lg:block" title={stats?.project.dir}>
-          {stats ? <>{stats.project.kind === "local" ? "local · " : ""}{stats.project.name} · {stats.files} files · {fmtBytes(stats.bytes)}{stats.hasNodeModules ? " · node_modules ✓" : ""}</> : projectId ? "" : "no project yet"}
+          {stats ? <>{where(stats.project)} · {stats.project.name} · {stats.files} files · {fmtBytes(stats.bytes)}{stats.hasNodeModules ? " · node_modules ✓" : ""}</> : projectId ? "" : "no project yet"}
         </div>
         <div className="flex-1 lg:hidden" />
         <button className="btn btn-ghost btn-sm btn-icon" title="Refresh" aria-label="Refresh workspace" onClick={() => { void refreshAll(); setPvKey((k) => k + 1); }}><RefreshCw className="size-3.5" /></button>

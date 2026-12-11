@@ -196,10 +196,15 @@ function ModelsPanel({ p, reload }: { p: Provider; reload: () => void }) {
 }
 
 /* ───────────────────────── connection form ───────────────────────── */
-function ProviderForm({ d, set, isNew }: { d: Record<string, string>; set: (k: string, v: string) => void; isNew?: boolean }) {
+function ProviderForm({ d, set, isNew, storedKey }: { d: Record<string, string>; set: (k: string, v: string) => void; isNew?: boolean; storedKey?: string }) {
   const [show, setShow] = useState(false);
   const [adv, setAdv] = useState(false);
   const I = (k: string, ph = "") => <input className="input" value={d[k] ?? ""} placeholder={ph} onChange={(e) => set(k, e.target.value)} />;
+  // "keep" = the stored key stays, "set" = a new key replaces it, "clear" = the
+  // stored key is removed when the form is saved.
+  const mode = d.apiKeyMode || (storedKey ? "keep" : "none");
+  const setMode = (m: string) => set("apiKeyMode", m);
+  const masked = storedKey ? `${storedKey.slice(0, 3)}${"•".repeat(Math.max(4, Math.min(12, storedKey.length - 3)))}${storedKey.slice(-3)}` : "";
   return (
     <div className="space-y-6">
       <div className="grid sm:grid-cols-2 gap-4">
@@ -207,9 +212,46 @@ function ProviderForm({ d, set, isNew }: { d: Record<string, string>; set: (k: s
         <Field label="Base URL"><input className="input font-mono text-xs" value={d.baseUrl ?? ""} onChange={(e) => set("baseUrl", e.target.value)} placeholder="https://api.example.com/v1" /></Field>
         <Field label="API key" hint={isNew ? "Leave empty for providers that need no key." : undefined} className="sm:col-span-2">
           <div className="flex gap-2">
-            <input className="input font-mono text-xs" type={show ? "text" : "password"} autoComplete="off" value={d.apiKey ?? ""} onChange={(e) => set("apiKey", e.target.value)} placeholder="sk-…" />
+            <input
+              className="input font-mono text-xs"
+              type={show ? "text" : "password"}
+              autoComplete="off"
+              value={d.apiKey ?? ""}
+              disabled={mode === "clear"}
+              onChange={(e) => {
+                set("apiKey", e.target.value);
+                setMode(e.target.value ? "set" : storedKey ? "keep" : "none");
+              }}
+              placeholder={isNew ? "sk-…" : storedKey ? "A key is stored — type to replace it" : "sk-…"}
+            />
             <button type="button" className="btn btn-icon" onClick={() => setShow(!show)} title={show ? "Hide key" : "Reveal key"} aria-label={show ? "Hide key" : "Reveal key"} aria-pressed={show}>{show ? <EyeOff className="size-4" /> : <Eye className="size-4" />}</button>
           </div>
+          {!isNew && storedKey && (
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px]">
+              {mode === "keep" && (
+                <>
+                  <span className="badge badge-ok">stored</span>
+                  <span className="font-mono text-slate-400">{show ? storedKey : masked}</span>
+                  <span className="text-slate-500">kept as it is until you change it</span>
+                  <button type="button" className="btn btn-sm btn-danger" onClick={() => { set("apiKey", ""); setMode("clear"); }}>Remove key</button>
+                </>
+              )}
+              {mode === "set" && (
+                <>
+                  <span className="badge badge-warn">new key</span>
+                  <span className="text-slate-400">replaces the stored key when you save</span>
+                  <button type="button" className="btn btn-sm" onClick={() => { set("apiKey", ""); setMode("keep"); }}>Undo</button>
+                </>
+              )}
+              {mode === "clear" && (
+                <>
+                  <span className="badge badge-err">removed</span>
+                  <span className="text-slate-400">the stored key is deleted when you save</span>
+                  <button type="button" className="btn btn-sm" onClick={() => setMode("keep")}>Undo</button>
+                </>
+              )}
+            </div>
+          )}
         </Field>
         <Field label="Description" className="sm:col-span-2">{I("description", "What is this provider?")}</Field>
       </div>
@@ -246,17 +288,29 @@ function ProviderForm({ d, set, isNew }: { d: Record<string, string>; set: (k: s
 }
 
 const toDraft = (p: Provider): Record<string, string> => ({
-  name: p.name, baseUrl: p.baseUrl, apiKey: p.apiKey || "", description: p.description || "",
+  name: p.name, baseUrl: p.baseUrl, description: p.description || "",
+  apiKey: "", apiKeyMode: p.apiKey ? "keep" : "none",
   ep_chat: p.endpoints.chat || "", ep_models: p.endpoints.models || "", ep_image: p.endpoints.image || "", ep_imageEdit: p.endpoints.imageEdit || "", ep_video: p.endpoints.video || "", ep_videoStatus: p.endpoints.videoStatus || "",
   imageKind: p.imageKind || "", videoKind: p.videoKind || "", authHeader: p.authHeader || "", authPrefix: p.authPrefix ?? "",
   headers: p.headers ? JSON.stringify(p.headers) : "", extraBody: p.extraBody ? JSON.stringify(p.extraBody) : "",
 });
-const fromDraft = (d: Record<string, string>) => ({
-  name: d.name, baseUrl: d.baseUrl, apiKey: d.apiKey || undefined, description: d.description,
-  endpoints: { chat: d.ep_chat || "/chat/completions", models: d.ep_models, image: d.ep_image || undefined, imageEdit: d.ep_imageEdit || undefined, video: d.ep_video || undefined, videoStatus: d.ep_videoStatus || undefined },
-  imageKind: d.imageKind || undefined, videoKind: d.videoKind || undefined, authHeader: d.authHeader || undefined, authPrefix: d.authPrefix === "" ? undefined : d.authPrefix,
-  headers: parseJson(d.headers, "Headers"), extraBody: parseJson(d.extraBody, "Extra body"),
-});
+/**
+ * The request body of the connection form.
+ * Only the fields the user really changed are sent, so saving never clears
+ * something that was configured before. The API key is only sent when it was
+ * replaced or removed on purpose.
+ */
+const fromDraft = (d: Record<string, string>) => {
+  const mode = d.apiKeyMode || "none";
+  const apiKey = mode === "set" ? d.apiKey : mode === "clear" ? "" : undefined;
+  return {
+    name: d.name, baseUrl: d.baseUrl, description: d.description,
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    endpoints: { chat: d.ep_chat || "/chat/completions", models: d.ep_models || "", image: d.ep_image || "", imageEdit: d.ep_imageEdit || "", video: d.ep_video || "", videoStatus: d.ep_videoStatus || "" },
+    imageKind: d.imageKind || "", videoKind: d.videoKind || "", authHeader: d.authHeader || "", authPrefix: d.authPrefix ?? "",
+    headers: parseJson(d.headers, "Headers"), extraBody: parseJson(d.extraBody, "Extra body"),
+  };
+};
 
 /** An unsaved connection form, kept per provider while the user switches between providers. */
 type Drafts = Record<string, { base: Record<string, string>; d: Record<string, string> }>;
@@ -346,7 +400,7 @@ function ProviderDetail({ p, reload, drafts, setDrafts, onDeleted }: { p: Provid
             <span>This provider needs an API key before it can answer requests.{p.keyUrl && <> <a className="underline font-medium" href={p.keyUrl} target="_blank" rel="noreferrer">Get a key</a>, paste it below and save.</>}</span>
           </div>
         )}
-        <ProviderForm d={d} set={set} />
+        <ProviderForm d={d} set={set} storedKey={p.apiKey} />
       </Section>
 
       <Section title="Models" sub={`${p.models.length} models · ${enabledCount} enabled · search, test and manage them`} open={modelsOpen} onToggle={() => setModelsOpen(!modelsOpen)}>
@@ -476,7 +530,7 @@ export default function Providers() {
   const [listM, setListM] = useState(false);
   const [closed, setClosed] = useLocal<Record<string, boolean>>("providers-groups", {});
   const [drafts, setDrafts] = useState<Drafts>({});
-  const [d, setD] = useState<Record<string, string>>({ name: "", baseUrl: "", apiKey: "", ep_chat: "/chat/completions", ep_models: "/models" });
+  const [d, setD] = useState<Record<string, string>>({ name: "", baseUrl: "", apiKey: "", apiKeyMode: "none", ep_chat: "/chat/completions", ep_models: "/models" });
   const [busy, setBusy] = useState(false);
 
   const all = useMemo(() => data ?? [], [data]);

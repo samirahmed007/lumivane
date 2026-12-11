@@ -189,6 +189,8 @@ export interface Msg {
   usage?: { prompt?: number; completion?: number; estimated?: boolean };
   skill?: string;
   flags?: { thinking?: boolean; web?: boolean; agent?: boolean };
+  /** A message the app added itself (the continuation of an interrupted answer) — it is not shown. */
+  hidden?: boolean;
   statusText?: string;
   feedback?: "good" | "bad";
   feedbackNote?: string;
@@ -210,10 +212,15 @@ export interface Project {
   id: string;
   name: string;
   dir: string;
-  kind: "managed" | "local";
+  /** "managed" = created by Lumivane, "local" = a folder you opened, "cloud" = the workspace in the cloud. */
+  kind: "managed" | "local" | "cloud";
   chatId?: string;
   createdAt: number;
   allowAll?: boolean;
+  /** The id of the connected machine this project lives on (cloud deployments). */
+  bridge?: string;
+  /** The name of that machine, shown in the interface. */
+  machine?: string;
 }
 
 export type Ev =

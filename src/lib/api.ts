@@ -9,6 +9,9 @@ import { connect, disconnect, listMcp, mcpStatus, testServer } from "./mcp";
 import { cleanName, importSkillsFromUrl, listSkills, nameTaken } from "./skills";
 import { activeRunForChat, approveTool, getRun, startRun, stopRun, subscribe } from "./runner";
 import * as ws from "./workspace";
+import { NO_MACHINE } from "./workspace";
+import * as published from "./published";
+import * as bridge from "./bridge";
 import { deleteMedia, generateImage, listMedia, submitImageBatch, submitVideo, testImageModel } from "./media";
 import { readMedia, serveMedia, isServerless, mediaDriver, mediaDownloadName } from "./blob";
 import { ensureDirs, mimeOf, PUBLISH_DIR, serveFile, WORKSPACE_ROOT, DATA_DIR } from "./paths";
@@ -49,11 +52,11 @@ const bad = (m: string, s = 400) => new HttpError(s, m);
 export async function dispatch(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const pathname = url.pathname.replace(/^\/api/, "") || "/";
-  // The agent workspace, the terminal and the file browser need a local file
-  // system. A serverless deployment has none, so they are refused with a clear
-  // message instead of failing in the middle of an operation.
-  if (isServerless() && /^\/(projects|workspace|terminal|published|fs)(\/|$)/.test(pathname)) {
-    return J({ error: "This feature needs a local file system. It is available in the desktop app and in self-hosted installations." }, 501);
+  // The file browser lists the folders of a machine. A serverless deployment has
+  // no disk of its own, so it asks the connected machine instead; without one it
+  // refuses with a clear message.
+  if (isServerless() && /^\/fs(\/|$)/.test(pathname) && !(await bridgeMachine())) {
+    return J({ error: NO_MACHINE }, 501);
   }
   for (const r of routes) {
     if (r.m !== req.method) continue;
@@ -115,11 +118,18 @@ on("GET", "/about", async () => {
 
 /** What this installation can do — the cloud build has no local file system. */
 function capabilities() {
+  const cloud = isServerless();
+  const store = mediaDriver();
   return {
-    media: mediaDriver(),
-    workspace: !isServerless(),
-    files: !isServerless(),
-    serverless: isServerless(),
+    media: store,
+    // The workspace exists everywhere: on a server it is a folder on the disk,
+    // in the cloud the files live in the media store and the commands run in
+    // the container.
+    workspace: !cloud || store === "blob" || !!process.env.LUMIVANE_CLOUD_WORKSPACE,
+    files: !cloud || store === "blob" || !!process.env.LUMIVANE_CLOUD_WORKSPACE,
+    localFiles: !cloud,
+    commands: true,
+    serverless: cloud,
   };
 }
 on("GET", "/capabilities", () => capabilities());
@@ -128,16 +138,39 @@ on("GET", "/capabilities", () => capabilities());
 on("GET", "/providers", () => listProviders());
 on("POST", "/providers", async (c) => {
   const b = (await c.body()) as Partial<Provider>;
-  if (!b.name || !b.baseUrl) throw bad("name and baseUrl are required");
+  const name = String(b.name || "").trim();
+  const baseUrl = String(b.baseUrl || "").trim().replace(/\/+$/, "");
+  if (!name) throw bad("A name is required");
+  if (!baseUrl) throw bad("A base URL is required");
+  if (!/^https?:\/\//i.test(baseUrl)) throw bad("The base URL must start with http:// or https://");
   const all = await listProviders();
-  const id = "c-" + (b.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 20) || "provider") + "-" + store.uid().slice(0, 4);
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 20) || "provider";
+  const id = `c-${slug}-${store.uid().slice(0, 4)}`;
   const p: Provider = {
-    id, name: b.name, description: b.description, baseUrl: b.baseUrl.replace(/\/+$/, ""), apiKey: b.apiKey, requiresKey: b.requiresKey ?? !!b.apiKey, enabled: b.enabled ?? true, category: "custom",
-    headers: b.headers, authHeader: b.authHeader, authPrefix: b.authPrefix, extraBody: b.extraBody,
-    endpoints: { chat: "/chat/completions", models: "/models", ...(b.endpoints || {}) }, imageKind: b.imageKind, videoKind: b.videoKind, modelsKind: b.modelsKind,
-    models: [], order: all.length + 1, defaultModel: b.defaultModel, docsUrl: b.docsUrl, notes: b.notes,
+    id,
+    name,
+    description: b.description,
+    baseUrl,
+    apiKey: typeof b.apiKey === "string" ? b.apiKey.trim() || undefined : undefined,
+    requiresKey: b.requiresKey ?? !!b.apiKey,
+    enabled: b.enabled ?? true,
+    category: "custom",
+    headers: b.headers,
+    authHeader: b.authHeader,
+    authPrefix: b.authPrefix,
+    extraBody: b.extraBody,
+    endpoints: { chat: "/chat/completions", models: "/models", ...(b.endpoints || {}) },
+    imageKind: b.imageKind,
+    videoKind: b.videoKind,
+    modelsKind: b.modelsKind,
+    models: [],
+    order: all.length + 1,
+    defaultModel: b.defaultModel,
+    docsUrl: b.docsUrl,
+    notes: b.notes,
   };
   await saveProvider(p);
+  log("info", "providers", `Custom provider created: ${p.name} (${p.baseUrl})`);
   return p;
 });
 on("PUT", "/providers/bulk", async (c) => {
@@ -153,9 +186,33 @@ on("PUT", "/providers/:id", async (c) => {
   const cur = await getProvider(c.p.id);
   if (!cur) throw bad("not found", 404);
   const b = (await c.body()) as Partial<Provider>;
-  const { models: _m, id: _i, builtin: _b, ...rest } = b;
-  void _m; void _i; void _b;
-  const next: Provider = { ...cur, ...rest, endpoints: { ...cur.endpoints, ...(b.endpoints || {}) } };
+  const { models: _m, id: _i, builtin: _b, category: _c, ...rest } = b;
+  void _m; void _i; void _b; void _c;
+  // A field-level patch: everything the request does not mention stays exactly
+  // as it is. Nothing of the stored configuration is lost by accident.
+  const next: Provider = { ...cur };
+  for (const [k, v] of Object.entries(rest)) {
+    if (v === undefined) continue;
+    (next as unknown as Record<string, unknown>)[k] = v;
+  }
+  // The API key is special: an empty value removes the stored key on purpose.
+  if (typeof b.apiKey === "string") {
+    const key = b.apiKey.trim();
+    next.apiKey = key || undefined;
+  }
+  // Optional text fields: an empty value clears them.
+  for (const k of ["description", "authHeader", "authPrefix", "imageKind", "videoKind", "modelsKind", "docsUrl", "notes", "defaultModel"] as const) {
+    if (typeof b[k] === "string" && !(b[k] as string).trim()) (next as unknown as Record<string, unknown>)[k] = undefined;
+  }
+  if (b.endpoints) {
+    const merged: Record<string, string> = { ...cur.endpoints } as Record<string, string>;
+    for (const [k, v] of Object.entries(b.endpoints)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === "string" && !v.trim()) delete merged[k];
+      else merged[k] = v as string;
+    }
+    next.endpoints = merged as Provider["endpoints"];
+  }
   if (next.baseUrl) next.baseUrl = next.baseUrl.replace(/\/+$/, "");
   return saveProvider(next);
 });
@@ -168,8 +225,10 @@ on("POST", "/providers/:id/fetch-models", async (c) => {
   const p = await getProvider(c.p.id);
   if (!p) throw bad("not found", 404);
   try {
-    const models = await fetchModels(p);
-    const next = { ...p, models, modelsFetchedAt: Date.now() };
+    let used = "";
+    const models = await fetchModels(p, { onEndpoint: (ep) => (used = ep) });
+    const next: Provider = { ...p, models, modelsFetchedAt: Date.now() };
+    if (used && !p.endpoints.models) next.endpoints = { ...p.endpoints, models: used };
     await saveProvider(next);
     log("info", "providers", `Fetched ${models.length} models from ${p.name}`);
     return next;
@@ -327,6 +386,73 @@ on("POST", "/mcp/:id/connect", async (c) => {
 });
 on("POST", "/mcp/:id/disconnect", async (c) => disconnect(c.p.id));
 
+/* ═════════ The local connector (bridge) ═════════ */
+/**
+ * A cloud deployment has no file system of its own. The connector is a small
+ * program that runs on the user's own computer and executes the file and shell
+ * operations for the instance. It authenticates with a shared token.
+ */
+async function bridgeToken(): Promise<string> {
+  const env = process.env.LUMIVANE_BRIDGE_TOKEN || "";
+  if (env) return env;
+  const rec = await store.get<{ value: string }>("instance", "bridge-token");
+  return rec?.value || "";
+}
+/** The machine that is currently connected (null when there is none). */
+async function bridgeMachine(): Promise<bridge.BridgeSession | null> {
+  return bridge.activeBridge();
+}
+on("GET", "/bridge/status", async () => {
+  const sessions = await bridge.bridgeSessions();
+  const active = await bridge.activeBridge();
+  const token = await bridgeToken();
+  return {
+    configured: !!token,
+    connected: !!active,
+    activeId: active?.id || null,
+    sessions: sessions.map((s) => ({ id: s.id, name: s.name, platform: s.platform, os: s.os, online: bridge.bridgeOnline(s), lastSeen: s.lastSeen, workspaceRoot: s.workspaceRoot, preferred: s.id === active?.id })),
+  };
+});
+on("POST", "/bridge/token", async (c) => {
+  const b = (await c.body()) as { token?: string };
+  const cur = await bridgeToken();
+  const next = (b.token ?? "").trim() || cur || "lmv-" + store.uid().slice(4, 16);
+  await store.put("instance", "bridge-token", { value: next });
+  log("info", "bridge", "The connector token was changed");
+  return { token: next };
+});
+on("POST", "/bridge/prefer", async (c) => {
+  const b = (await c.body()) as { id: string | null };
+  await store.put("instance", "bridge-preferred", { id: b.id ?? "" });
+  return { ok: true };
+});
+on("POST", "/bridge/register", async (c) => {
+  const token = c.req.headers.get("x-lumivane-bridge") || "";
+  const want = await bridgeToken();
+  if (!want || token !== want) throw bad("The connector token is wrong.", 401);
+  const b = (await c.body()) as { name: string; platform: string; os?: string; workspaceRoot?: string };
+  const s = await bridge.registerBridge(b.name || "machine", b.platform || "unknown", b.os, b.workspaceRoot);
+  log("info", "bridge", `Connector connected: ${s.name} (${s.platform})`);
+  return s;
+});
+on("GET", "/bridge/jobs", async (c) => {
+  const token = c.req.headers.get("x-lumivane-bridge") || "";
+  const want = await bridgeToken();
+  if (!want || token !== want) throw bad("The connector token is wrong.", 401);
+  const id = c.url.searchParams.get("session") || "";
+  await bridge.touchBridge(id);
+  const job = await bridge.nextBridgeJob(id);
+  return job || null;
+});
+on("POST", "/bridge/jobs/:id/result", async (c) => {
+  const token = c.req.headers.get("x-lumivane-bridge") || "";
+  const want = await bridgeToken();
+  if (!want || token !== want) throw bad("The connector token is wrong.", 401);
+  const b = (await c.body()) as { ok?: boolean; result?: unknown; error?: string };
+  await bridge.finishBridgeJob(c.p.id, b.result, b.error);
+  return { ok: true };
+});
+
 /* ═════════ Skills ═════════ */
 on("GET", "/skills", () => listSkills());
 on("POST", "/skills", async (c) => {
@@ -430,8 +556,8 @@ on("POST", "/chats/:id/title", async (c) => {
 
 /* ═════════ Runs ═════════ */
 on("POST", "/runs", async (c) => {
-  const b = (await c.body()) as { chatId: string; text?: string; attachments?: any[]; ref?: string; flags?: { thinking?: boolean; web?: boolean; agent?: boolean } };
-  const run = await startRun({ chatId: b.chatId, user: b.text !== undefined ? { text: b.text, attachments: b.attachments } : undefined, ref: b.ref, flags: b.flags || {} });
+  const b = (await c.body()) as { chatId: string; text?: string; attachments?: any[]; ref?: string; resume?: boolean; flags?: { thinking?: boolean; web?: boolean; agent?: boolean } };
+  const run = await startRun({ chatId: b.chatId, user: b.text !== undefined ? { text: b.text, attachments: b.attachments } : undefined, ref: b.ref, flags: b.flags || {}, resume: !!b.resume });
   return { runId: run.id, chatId: run.chatId, assistantId: run.msg.id };
 });
 on("GET", "/runs/:id/events", (c) => {
@@ -513,9 +639,9 @@ on("DELETE", "/projects/:id", async (c) => {
 on("GET", "/workspace/:pid/tree", async (c) => ws.listDir(await proj(c.p.pid), c.url.searchParams.get("path") || ""));
 on("GET", "/workspace/:pid/stats", async (c) => {
   const p = await proj(c.p.pid);
-  const appRoot = ws.detectAppRoot(p);
-  const appDir = appRoot ? path.join(p.dir, appRoot) : p.dir;
-  return { ...ws.dirSize(p), procs: ws.listProcs(p.id), project: p, appRoot, hasNodeModules: fs.existsSync(path.join(appDir, "node_modules")) };
+  const appRoot = await ws.detectAppRoot(p);
+  const size = await ws.dirSize(p);
+  return { ...size, procs: ws.listProcs(p.id), project: p, appRoot, hasNodeModules: await ws.hasNodeModules(p, appRoot) };
 });
 on("GET", "/workspace/:pid/search", async (c) => {
   const p = await proj(c.p.pid);
@@ -524,14 +650,14 @@ on("GET", "/workspace/:pid/search", async (c) => {
   const sub = c.url.searchParams.get("path") || "";
   const include = c.url.searchParams.get("include") || "";
   const max = Math.min(500, Number(c.url.searchParams.get("max") || 200));
-  const hits = ws.grep(p, q, sub, include, max);
+  const hits = await ws.grep(p, q, sub, include, max);
   const files = new Set(hits.map((h) => h.split(":")[0]));
   return { results: hits, files: files.size, truncated: hits.length >= max };
 });
 on("GET", "/workspace/:pid/artifacts", async (c) => {
   const p = await proj(c.p.pid);
   const limit = Math.min(500, Number(c.url.searchParams.get("limit") || 200));
-  const all = ws.listArtifacts(p, limit);
+  const all = await ws.listArtifacts(p, limit);
   const q = (c.url.searchParams.get("q") || "").toLowerCase();
   const kind = c.url.searchParams.get("kind") || "";
   const items = all.filter((a) => (!q || a.path.toLowerCase().includes(q)) && (!kind || a.kind === kind));
@@ -540,45 +666,61 @@ on("GET", "/workspace/:pid/artifacts", async (c) => {
 on("GET", "/workspace/:pid/file", async (c) => ws.readText(await proj(c.p.pid), c.url.searchParams.get("path") || ""));
 on("PUT", "/workspace/:pid/file", async (c) => {
   const b = (await c.body()) as { path: string; content: string };
-  ws.writeText(await proj(c.p.pid), b.path, b.content);
+  await ws.writeText(await proj(c.p.pid), b.path, b.content);
 });
 on("DELETE", "/workspace/:pid/file", async (c) => ws.removePath(await proj(c.p.pid), c.url.searchParams.get("path") || ""));
 on("POST", "/workspace/:pid/mkdir", async (c) => {
   const b = (await c.body()) as { path: string };
-  const p = await proj(c.p.pid);
-  fs.mkdirSync(ws.resolveIn(p, b.path), { recursive: true });
+  await ws.mkdir(await proj(c.p.pid), b.path);
 });
 on("POST", "/workspace/:pid/move", async (c) => {
   const b = (await c.body()) as { from: string; to: string };
-  ws.movePath(await proj(c.p.pid), b.from, b.to);
+  await ws.movePath(await proj(c.p.pid), b.from, b.to);
 });
 on("GET", "/workspace/:pid/download", async (c) => {
   const p = await proj(c.p.pid);
   const rel = c.url.searchParams.get("path") || "";
-  const abs = ws.resolveIn(p, rel);
-  if (!fs.existsSync(abs)) throw bad("not found", 404);
-  if (fs.statSync(abs).isFile()) return serveFile(abs, c.req, { "content-disposition": `attachment; filename="${path.basename(abs)}"` });
-  const buf = ws.zipBuffer(p, rel);
-  return new Response(new Uint8Array(buf), { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${path.basename(rel || p.name)}.zip"` } });
+  const st = await ws.statFile(p, rel);
+  if (!st.exists && rel) throw bad("not found", 404);
+  if (!st.dir && st.exists) {
+    const data = await ws.readBinary(p, rel);
+    if (!data) throw bad("not found", 404);
+    return new Response(new Uint8Array(data), { headers: { "content-type": mimeOf(rel), "content-disposition": `attachment; filename="${path.posix.basename(rel)}"` } });
+  }
+  const buf = await ws.zipBuffer(p, rel);
+  return new Response(new Uint8Array(buf), { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${path.posix.basename(rel || p.name)}.zip"` } });
 });
 on("GET", "/workspace/:pid/raw/*", async (c) => {
   const p = await proj(c.p.pid);
-  let abs = ws.resolveIn(p, c.p.rest || "index.html");
-  if (fs.existsSync(/*turbopackIgnore: true*/ abs) && fs.statSync(/*turbopackIgnore: true*/ abs).isDirectory()) abs = path.join(abs, "index.html");
-  return serveFile(abs, c.req);
+  let rel = c.p.rest || "index.html";
+  const st = await ws.statFile(p, rel);
+  if (st.dir) rel = rel ? `${rel}/index.html` : "index.html";
+  const data = await ws.readBinary(p, rel);
+  if (!data) return new Response("Not found", { status: 404 });
+  return new Response(new Uint8Array(data), { headers: { "content-type": mimeOf(rel), "cache-control": "no-cache" } });
 });
 on("POST", "/workspace/:pid/publish", async (c) => {
   const b = (await c.body()) as { dir?: string };
   const p = await proj(c.p.pid);
-  const url = ws.publishDir(p, b.dir || "", ws.slugify(p.name));
+  let url: string;
+  try {
+    url = await ws.publishDir(p, b.dir || "", ws.slugify(p.name));
+  } catch (e) {
+    // A missing index.html or a folder that does not exist is a request error,
+    // not a fault of the server.
+    throw bad(errMsg(e), 400);
+  }
   log("info", "workspace", `Published ${p.name} → ${url}`);
   return { url };
 });
-on("GET", "/published", () => {
-  ensureDirs();
-  return fs.readdirSync(PUBLISH_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => ({ slug: d.name, url: `/p/${d.name}/`, at: fs.statSync(path.join(PUBLISH_DIR, d.name)).mtimeMs }));
+on("GET", "/published", async () => {
+  const all = await published.listPublished();
+  return all.map((r) => ({ slug: r.slug, url: `/p/${r.slug}/`, at: r.at, machine: r.machine }));
 });
-on("DELETE", "/published/:slug", (c) => fs.rmSync(path.join(PUBLISH_DIR, path.basename(c.p.slug)), { recursive: true, force: true }));
+on("DELETE", "/published/:slug", async (c) => {
+  await published.deletePublished(c.p.slug);
+  return { ok: true };
+});
 on("POST", "/workspace/upload", async (c) => {
   const fd = await c.req.formData();
   const chatId = String(fd.get("chatId") || "");
@@ -661,7 +803,15 @@ on("POST", "/terminal/:pid/clear", async (c) => {
 });
 on("GET", "/terminal/:pid/procs", (c) => ws.listProcs(c.p.pid));
 
-on("GET", "/fs/browse", (c) => {
+on("GET", "/fs/browse", async (c) => {
+  const machine = await bridgeMachine();
+  if (isServerless()) {
+    // The cloud has no disk of its own — the folders come from the connected machine.
+    if (!machine) throw bad(NO_MACHINE, 501);
+    const q = c.url.searchParams.get("path") || "";
+    const r = await bridge.runOnBridge<{ path: string; parent: string | null; entries: { name: string; type: string }[] }>(machine.id, "fs.browse", { path: q });
+    return { path: r.path, parent: r.parent, dirs: r.entries.filter((e) => e.type === "dir" && !e.name.startsWith(".")).map((e) => e.name).sort(), home: machine.workspaceRoot ? path.dirname(machine.workspaceRoot) : "" };
+  }
   const q = c.url.searchParams.get("path") || os.homedir();
   const abs = path.resolve(q);
   if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw bad("Not a directory");

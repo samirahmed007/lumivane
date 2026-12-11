@@ -1,5 +1,5 @@
 "use client";
-import { Download, Save, Settings as Cog } from "lucide-react";
+import { Download, Monitor, Save, Settings as Cog } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, toast, useApi } from "@/lib/client";
 import type { Settings } from "@/lib/types";
@@ -7,6 +7,134 @@ import { PageShell } from "../Shell";
 import { Field, LoadError, PageHeader, Spinner, Switch } from "../ui";
 import { ModelPicker } from "../ModelPicker";
 import { ThemePicker } from "../ThemeSwitch";
+
+/* ───────────── the local connector ───────────── */
+
+interface BridgeSession {
+  id: string;
+  name: string;
+  platform: string;
+  os?: string;
+  online: boolean;
+  lastSeen: number;
+  workspaceRoot?: string;
+  preferred: boolean;
+}
+interface BridgeStatus {
+  configured: boolean;
+  connected: boolean;
+  activeId: string | null;
+  sessions: BridgeSession[];
+}
+
+/** The panel that shows the local connector ("bridge") of the instance. */
+function ConnectorPanel() {
+  const { data, reload } = useApi<BridgeStatus>("/bridge/status");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [origin, setOrigin] = useState("");
+  useEffect(() => {
+    setOrigin(window.location.origin);
+    const saved = localStorage.getItem("lumivane.bridge.token") || "";
+    if (saved) setToken(saved);
+  }, []);
+  // The status is polled: the connector connects and disconnects on its own.
+  useEffect(() => {
+    const t = setInterval(() => reload(), 5000);
+    return () => clearInterval(t);
+  }, [reload]);
+
+  const rotate = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ token: string }>("/bridge/token", { method: "POST", body: {} });
+      localStorage.setItem("lumivane.bridge.token", r.token);
+      setToken(r.token);
+      toast("The connector token was changed — restart the connector with the new token.");
+      reload();
+    } catch {
+      /* logged */
+    }
+    setBusy(false);
+  };
+  const prefer = async (id: string) => {
+    await api("/bridge/prefer", { method: "POST", body: { id } }).catch(() => undefined);
+    reload();
+  };
+  const copy = async (text: string, msg: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(msg);
+    } catch {
+      toast("Could not copy — select the text and copy it manually.");
+    }
+  };
+  if (!data) return <div className="card p-5"><div className="grid place-items-center py-6"><Spinner className="size-5" /></div></div>;
+  const cmd = token ? `node scripts/bridge.js --cloud ${origin} --token ${token}` : "";
+  return (
+    <div className="card p-5 space-y-3">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="font-semibold flex items-center gap-2"><Monitor className="size-4" /> Local connector</h2>
+          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+            A deployment in the cloud has no file system of its own. The connector is a small program that runs on your
+            computer and carries out the file and shell commands for the agent, the skills, the terminal and the
+            workspace. A local installation uses its own disk and needs no connector.
+          </p>
+        </div>
+        <span className={"badge " + (data.connected ? "badge-ok" : data.configured ? "badge-warn" : "")}>
+          {data.connected ? "connected" : data.configured ? "waiting for a machine" : "not set up"}
+        </span>
+      </div>
+
+      {data.configured ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="input flex-1 min-w-[240px] font-mono text-xs truncate">{token || "the token is hidden — click “Show token”"}</code>
+            {!token && (
+              <button className="btn" onClick={async () => {
+                const r = await api<{ token: string }>("/bridge/token", { method: "POST", body: {} }).catch(() => null);
+                if (r?.token) {
+                  localStorage.setItem("lumivane.bridge.token", r.token);
+                  setToken(r.token);
+                }
+              }}>
+                Show token
+              </button>
+            )}
+            {token && <button className="btn" onClick={() => copy(token, "The token was copied.")}>Copy token</button>}
+            <button className="btn" disabled={busy} onClick={rotate}>{busy ? <Spinner /> : null} New token</button>
+          </div>
+          {cmd && (
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3">
+              <div className="text-xs text-slate-500 mb-1">Run this on the computer you want to connect:</div>
+              <code className="text-xs font-mono break-all text-slate-300">{cmd}</code>
+            </div>
+          )}
+          {data.sessions.length > 0 && (
+            <div className="space-y-1">
+              {data.sessions.map((s) => (
+                <div key={s.id} className="flex items-center gap-3 rounded-lg border border-slate-800 px-3 py-2">
+                  <span className={"size-2 rounded-full " + (s.online ? "bg-emerald-400" : "bg-slate-600")} />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm truncate">{s.name} <span className="text-xs text-slate-500">· {s.platform}</span></div>
+                    <div className="text-xs text-slate-500 truncate">{s.online ? "online" : "offline"} {s.workspaceRoot ? `· ${s.workspaceRoot}` : ""}</div>
+                  </div>
+                  {s.preferred ? <span className="text-xs text-emerald-400">in use</span> : <button className="btn" onClick={() => prefer(s.id)}>Use this one</button>}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="flex items-center gap-2">
+          <button className="btn btn-primary" disabled={busy} onClick={rotate}>{busy ? <Spinner /> : null} Set up the connector</button>
+          <span className="text-xs text-slate-500">A token is created — the connector uses it to prove its identity.</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /* A labelled switch row. It takes only props, so it is defined once: a component created inside a
    render is a new component every time and would remount its switch on each change. */
@@ -66,6 +194,9 @@ export default function SettingsPage() {
             <Field label="Read-aloud speed">{num("ttsRate", 0.5, 2)}</Field>
           </div>
           <p className="text-xs text-slate-500 leading-relaxed pt-2">Runs live on the server, not in your browser tab: closing or reloading the page doesn&apos;t stop the agent. Open the chat again and it re-attaches to the live stream. Cut-off replies are continued automatically, and earlier context is summarised when the window fills.</p>
+        </div>
+        <div className="lg:col-span-2">
+          <ConnectorPanel />
         </div>
         <div className="card p-5 lg:col-span-2">
           <h2 className="font-semibold mb-2">Install as an app</h2>

@@ -35,7 +35,53 @@ const WORKSPACE_DIR = process.env.WORKSPACE_DIR || path.join(app.getPath("userDa
 let win = null;
 let tray = null;
 let server = null;
+let bridge = null;
 let quitting = false;
+
+/* ───────── local connector ─────────
+   When the desktop app is used with a cloud instance, the connector gives that
+   instance access to this computer. It is started when a configuration exists:
+   ~/.lumivane/bridge.json or the environment variables below. */
+function bridgeConfig() {
+  const file = path.join(process.env.LUMIVANE_DATA || path.join(app.getPath("home"), ".lumivane"), "bridge.json");
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    /* no configuration */
+  }
+  const cloud = process.env.LUMIVANE_BRIDGE_CLOUD || cfg.cloud;
+  const token = process.env.LUMIVANE_BRIDGE_TOKEN || cfg.token;
+  return cloud && token ? { cloud: String(cloud).replace(/\/+$/, ""), token } : null;
+}
+
+function startBridge() {
+  const cfg = bridgeConfig();
+  if (!cfg) return;
+  // The connector script sits next to the Electron shell (packaged) or in the
+  // repository (development).
+  const script = fs.existsSync(path.join(__dirname, "bridge.js")) ? path.join(__dirname, "bridge.js") : path.join(DEV_ROOT, "scripts", "bridge.js");
+  if (!fs.existsSync(script)) return;
+  bridge = spawn(process.execPath, [script, "--cloud", cfg.cloud, "--token", cfg.token], {
+    env: { ...process.env, LUMIVANE_DATA: process.env.LUMIVANE_DATA || DATA_DIR },
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  bridge.on("exit", () => {
+    bridge = null;
+  });
+}
+
+function stopBridge() {
+  if (bridge) {
+    try {
+      bridge.kill();
+    } catch {
+      /* already gone */
+    }
+    bridge = null;
+  }
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
@@ -118,6 +164,7 @@ function showWindow() {
 function quitAll() {
   quitting = true;
   stopServer();
+  stopBridge();
   if (tray) tray.destroy();
   app.quit();
 }
@@ -146,6 +193,7 @@ function createTray() {
 
 app.whenReady().then(async () => {
   startServer();
+  startBridge();
   createTray();
   try {
     await waitForServer();
@@ -160,4 +208,5 @@ app.on("window-all-closed", () => {});
 app.on("before-quit", () => {
   quitting = true;
   stopServer();
+  stopBridge();
 });

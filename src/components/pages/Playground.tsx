@@ -107,6 +107,7 @@ export default function Playground() {
     if (!needle) return [] as number[];
     const out: number[] = [];
     msgs.forEach((m, i) => {
+      if (m.hidden) return;
       const t = m.parts.map((p) => (p.type === "text" ? p.text : p.type === "think" ? p.text : "")).join("\n").toLowerCase();
       if (t.includes(needle)) out.push(i);
     });
@@ -308,10 +309,10 @@ export default function Playground() {
     } catch { /* logged */ }
   };
 
-  const startRun = async (id: string, text?: string, attachments?: PendingAtt[]) => {
+  const startRun = async (id: string, text?: string, attachments?: PendingAtt[], opts?: { resume?: boolean; flags?: Flags }) => {
     stick.current = true;
     try {
-      const r = await api<{ runId: string }>("/runs", { method: "POST", body: { chatId: id, text, attachments: attachments?.map(({ uploading, preview, error, ...a }) => (void uploading, void preview, void error, a)), ref, flags } });
+      const r = await api<{ runId: string }>("/runs", { method: "POST", body: { chatId: id, text, resume: !!opts?.resume, attachments: attachments?.map(({ uploading, preview, error, ...a }) => (void uploading, void preview, void error, a)), ref, flags: opts?.flags || flags } });
       const c = await api<Chat>(`/chats/${id}`);
       setTitle(c.title);
       setMsgs(c.messages);
@@ -370,9 +371,13 @@ export default function Playground() {
     if (v === "good") toast("Thanks — marked as a good response");
     else if (v === "bad") toast("Thanks — this feedback helps improve the responses");
   };
-  const onContinue = () => {
+  const onContinue = (i: number) => {
     const id = chatIdRef.current;
-    if (id) void startRun(id, "Continue exactly from where you stopped. Do not restart or repeat finished work.");
+    if (!id) return;
+    // The answer continues with the same modes it had before.
+    const prev = msgs[i];
+    const f = prev?.flags;
+    void startRun(id, undefined, undefined, { resume: true, flags: f ? { thinking: !!f.thinking, web: !!f.web, agent: !!f.agent } : flags });
   };
 
   /* ── branch: fork the conversation at a message into a new chat ── */
@@ -585,7 +590,7 @@ export default function Playground() {
               ) : (
                 msgs.map((m, i) => (
                   <div key={m.id} data-msg={i} className="scroll-mt-24">
-                    <MessageView key={m.id} m={m} i={i} tick={m === live ? tick : 0} running={running} isLiveMsg={m === live} projectId={projectId || undefined} onEdit={onEdit} onDelete={onDelete} onResend={onResend} onRegen={onRegen} onContinue={onContinue} onApprove={approve} onBranch={onBranch} onFeedback={onFeedback} />
+                    {m.hidden ? null : <MessageView key={m.id} m={m} i={i} tick={m === live ? tick : 0} running={running} isLiveMsg={m === live} projectId={projectId || undefined} onEdit={onEdit} onDelete={onDelete} onResend={onResend} onRegen={onRegen} onContinue={onContinue} onApprove={approve} onBranch={onBranch} onFeedback={onFeedback} />}
                   </div>
                 ))
               )}

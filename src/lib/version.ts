@@ -1,6 +1,6 @@
 export const APP_NAME = "Lumivane";
 export const APP_TAGLINE = "AI Gateway · Agent Studio · Media Studio";
-export const APP_VERSION = "2.6.0";
+export const APP_VERSION = "2.7.0";
 export const APP_AUTHOR = "Samir Uddin Ahmed";
 
 export interface ChangelogEntry {
@@ -11,6 +11,21 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "2.7.0",
+    date: "2026-12-11",
+    title: "Works in the cloud · local connector · fixed tool calls",
+    items: [
+      "The cloud deployment is now fully usable: the workspaces live in the media store (encrypted), commands run in the container, and every page — agent, skills, terminal, files, preview, publishing, Media Studio and the /v1 gateway — works without a local disk.",
+      "New local connector: a small program that runs on your computer and carries out the file and shell commands for a cloud deployment. Settings shows the status, the shared token and the connected machines; the connector is started with “node scripts/bridge.js --cloud <address> --token <token>”. The desktop app starts it automatically.",
+      "Agent tools: models that can call tools natively are now driven that way, every other model uses the text protocol of Lumivane. Arguments are read correctly no matter which of the usual formats the model writes.",
+      "Fixed: a running answer could not be stopped — the stop button only closed the window of the browser. The request is now really aborted on the server.",
+      "Fixed: after an interruption the conversation can be continued: the “Continue” button picks up the same answer with the same settings.",
+      "Providers: a custom provider can be created and saved again, the models can be fetched from it, and the stored API key is kept until it is really changed — the key can now also be removed.",
+      "The workspace shows where its files live: this computer, the cloud or a connected machine.",
+      "Published sites are served from wherever they were published — the data folder, the media store or the connected machine.",
+    ],
+  },
   {
     version: "2.6.0",
     date: "2026-12-10",

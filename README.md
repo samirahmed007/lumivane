@@ -169,7 +169,25 @@ Without them Lumivane still runs, but the serverless file system is ephemeral: c
 
 What works in the cloud: every page, the Playground (streaming, tools, web, skills, MCP), the full Media Studio, the `/v1` gateway, providers, routing, keys, settings and logs.
 
-What needs a local file system (desktop, self‑hosted server, or a Vercel machine with a persistent disk): the **agent workspace**, the **integrated terminal**, the **file browser** and **publishing a folder to a live URL**. Those endpoints answer with a clear message instead of failing in the middle of an operation.
+The **workspace** of a cloud instance lives in the media store — the files are encrypted, the commands run in the container — so the agent, the file tree, the terminal, the preview and publishing all work without a local disk. To let the agent work on **your own** computer (your folders, your tools, your projects), run the **local connector** on that computer.
+
+### 🔌 Local connector (cloud → your computer)
+
+A cloud deployment has no access to your disk. The connector is a small program that runs on your computer, keeps the connection to the instance open and carries out the file and shell commands for the agent, the skills, the terminal and the workspace. Nothing of your machine is reachable without the shared token.
+
+```bash
+# 1. In the app: Settings → Local connector → "Set up the connector" (creates the token)
+# 2. On your computer:
+node scripts/bridge.js --cloud https://your-instance.vercel.app --token lmv-…
+```
+
+The connector can also read `~/.lumivane/bridge.json`:
+
+```json
+{ "cloud": "https://your-instance.vercel.app", "token": "lmv-…" }
+```
+
+Settings shows which machines are connected, which one is in use and lets you change the token. The desktop app starts the connector automatically.
 
 ### 🏠 Self‑hosted (any server)
 

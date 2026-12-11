@@ -59,38 +59,109 @@ async function blobs() {
   return blobMod;
 }
 
+/**
+ * A blob store can be public or private. Newer stores are private, and a
+ * public upload into a private store fails. The mode is detected once and
+ * then remembered for the whole process.
+ */
+let blobAccess: "public" | "private" | null = null;
+export function blobAccessMode(): "public" | "private" | null {
+  return blobAccess;
+}
+const privateStore = (e: unknown) => /private (access|store)/i.test(errMsg(e));
+
+/** The access modes to try (the detected one first). */
+function accessModes(): ("public" | "private")[] {
+  return blobAccess ? [blobAccess] : ["public", "private"];
+}
+
+/** Put a file into the store. */
+export async function blobUpload(pathname: string, data: Buffer, opts: { contentType?: string; overwrite?: boolean } = {}): Promise<{ url?: string }> {
+  const { put } = await blobs();
+  const token = mediaToken();
+  let last: unknown = null;
+  for (const access of accessModes()) {
+    try {
+      const res = await put(pathname, data, {
+        access,
+        contentType: opts.contentType || "application/octet-stream",
+        addRandomSuffix: false,
+        allowOverwrite: opts.overwrite !== false,
+        cacheControlMaxAge: 60 * 60 * 24 * 30,
+        token,
+      });
+      blobAccess = access;
+      return { url: res.url };
+    } catch (e) {
+      last = e;
+      if (access === "public" && privateStore(e)) continue; // the store is private — try again
+      throw e;
+    }
+  }
+  throw last;
+}
+
+/** Read a file from the store. */
+export async function blobDownload(pathname: string): Promise<{ data: Buffer; contentType?: string; uploadedAt?: Date } | null> {
+  const { get } = await blobs();
+  const token = mediaToken();
+  let last: unknown = null;
+  for (const access of accessModes()) {
+    try {
+      const res = await get(pathname, { access, token });
+      if (!res) return null;
+      if (res.statusCode !== 200 || !res.stream) return null;
+      blobAccess = access;
+      const data = Buffer.from(await new Response(res.stream).arrayBuffer());
+      return { data, contentType: res.blob.contentType, uploadedAt: res.blob.uploadedAt };
+    } catch (e) {
+      last = e;
+      if (access === "public" && privateStore(e)) continue;
+      throw e;
+    }
+  }
+  throw last;
+}
+
+/** Remove a file from the store. */
+export async function blobRemove(pathname: string): Promise<void> {
+  const { del } = await blobs();
+  const token = mediaToken();
+  await del(pathname, { token }).catch((e) => log("warn", "media", `Could not delete blob ${pathname}`, errMsg(e)));
+}
+
+/** List the files of a folder. */
+export async function blobList(prefix: string): Promise<{ pathname: string; size: number; uploadedAt: Date }[]> {
+  const { list } = await blobs();
+  const token = mediaToken();
+  const out: { pathname: string; size: number; uploadedAt: Date }[] = [];
+  let cursor: string | undefined;
+  do {
+    const res = await list({ prefix, token, limit: 1000, cursor });
+    for (const b of res.blobs) out.push({ pathname: b.pathname, size: b.size, uploadedAt: b.uploadedAt });
+    cursor = res.hasMore ? res.cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
 /** Pathname of an asset inside the blob store. */
 function blobPath(file: string) {
   return `media/${path.basename(file)}`;
 }
 
 async function blobPut(name: string, buf: Buffer, mime: string): Promise<StoredMedia> {
-  const { put } = await blobs();
-  const token = mediaToken();
-  const res = await put(blobPath(name), buf, {
-    access: "public",
-    contentType: mime,
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    cacheControlMaxAge: 60 * 60 * 24 * 30,
-    token,
-  });
+  const res = await blobUpload(blobPath(name), buf, { contentType: mime });
   return { file: name, url: res.url, size: buf.length };
 }
 
 async function blobGet(file: string): Promise<{ buf: Buffer; mime: string } | null> {
-  const { get } = await blobs();
-  const token = mediaToken();
-  const res = await get(blobPath(file), { access: "public", token });
-  if (!res || res.statusCode !== 200 || !res.stream) return null;
-  const buf = Buffer.from(await new Response(res.stream).arrayBuffer());
-  return { buf, mime: res.blob.contentType || mimeOf(file) };
+  const res = await blobDownload(blobPath(file));
+  if (!res) return null;
+  return { buf: res.data, mime: res.contentType || mimeOf(file) };
 }
 
 async function blobDel(file: string): Promise<void> {
-  const { del } = await blobs();
-  const token = mediaToken();
-  await del(blobPath(file), { token }).catch((e) => log("warn", "media", `Could not delete blob ${file}`, errMsg(e)));
+  await blobRemove(blobPath(file));
 }
 
 /* ───────────── Public API ───────────── */

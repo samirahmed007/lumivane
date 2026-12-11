@@ -270,7 +270,7 @@ interface MV {
   onDelete: (i: number) => void;
   onResend: (i: number) => void;
   onRegen: (i: number) => void;
-  onContinue: () => void;
+  onContinue: (i: number) => void;
   onApprove: (toolId: string, allow: boolean, always?: boolean) => void;
   onBranch?: (i: number) => void;
   onFeedback?: (i: number, v: "good" | "bad" | null, note?: string) => void;
@@ -415,7 +415,7 @@ function MessageViewImpl({ m, i, running, isLiveMsg, projectId, onEdit, onDelete
           <button type="button" className="btn btn-ghost btn-sm btn-icon" title="Copy as plain text" aria-label="Copy as plain text" onClick={() => copyText(plainOf(text), "Copied as text")}><Copy className="size-3.5" /></button>
           <button type="button" className={cx("btn btn-ghost btn-sm btn-icon", speaking && "text-violet-300")} title="Read aloud" aria-label="Read aloud" onClick={speak}>{speaking ? <Square className="size-3.5" /> : <Volume2 className="size-3.5" />}</button>
           <button type="button" className="btn btn-ghost btn-sm btn-icon" title="Regenerate" aria-label="Regenerate response" disabled={running} onClick={() => onRegen(i)}><RefreshCw className="size-3.5" /></button>
-          {(m.status === "stopped" || m.status === "error") && <button className="btn btn-sm btn-ok" disabled={running} onClick={onContinue}><Play className="size-3.5" /> Continue</button>}
+          {(m.status === "stopped" || m.status === "error") && <button className="btn btn-sm btn-ok" disabled={running} onClick={() => onContinue(i)}><Play className="size-3.5" /> Continue</button>}
           <button type="button" className="btn btn-ghost btn-sm btn-icon" title="Delete" aria-label="Delete message" disabled={running} onClick={() => onDelete(i)}><Trash2 className="size-3.5" /></button>
           <div className="relative ml-0.5">
             <button type="button" className={cx("btn btn-ghost btn-sm btn-icon", menuOpen && "bg-white/[.08] text-[color:var(--text)]")} title="More actions" aria-label="More actions" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}><MoreHorizontal className="size-3.5" /></button>

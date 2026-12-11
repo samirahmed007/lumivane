@@ -7,11 +7,18 @@ import { listSkills } from "./skills";
 import { callMcp, mcpCatalogText } from "./mcp";
 import { fetchUrlText, webSearch } from "./web";
 import { extractBlocks } from "./codemeta";
+import { BLOCK_PARAMS, findToolCall, normalizeArgs, parseToolBlock, toolBlockSpan } from "./toolparse";
 import * as ws from "./workspace";
 import { mimeOf } from "./paths";
 import type { Att, Chat, Ev, Msg, Part, Project, Settings, Skill } from "./types";
 
-type LlmMsg = { role: "user" | "assistant"; content: string | { type: string; text?: string; image_url?: { url: string } }[] };
+type LlmMsg = {
+  role: "user" | "assistant" | "tool" | "system";
+  content: string | { type: string; text?: string; image_url?: { url: string } }[];
+  tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];
+  tool_call_id?: string;
+  name?: string;
+};
 type ToolPart = Extract<Part, { type: "tool" }>;
 type Flags = { thinking?: boolean; web?: boolean; agent?: boolean };
 
@@ -163,6 +170,24 @@ ${mcp ? `\n# MCP CATALOG (call with mcp_call: server :: tool(args))\n${mcp}\n` :
 ${skills.length ? `\n# SKILL CATALOG (load_skill name)\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}\n` : ""}`;
 }
 
+/**
+ * The short list of the tools — used when the provider sends the tools as
+ * real functions. The model then calls them through the interface of the
+ * conversation and must not write the XML form.
+ */
+function toolList(tools: string[]) {
+  return `# TOOLS
+The tools of this conversation are sent to you as real functions. Call them through that interface — one call at a time, with the arguments of the tool. Do NOT write the XML form below: a call that is written as text is not executed.
+Never invent a tool result: the result arrives in the next message.
+
+${tools
+  .map((t) => {
+    const d = TOOL_DEFS[t];
+    return d ? `- ${t}: ${d.desc} (${Object.entries(d.params).map(([k, v]) => `${k}${v.required ? "" : "?"}`).join(", ")})` : `- ${t}`;
+  })
+  .join("\n")}`;
+}
+
 const AGENT_RULES = `# HOW YOU WORK (Lumivane Agent)
 You are an autonomous senior software engineer with FULL access to a sandboxed workspace (files + a real bash terminal + internet). You build, install, run, test and fix until the task is truly complete.
 1. NARRATE: before every tool call write one short sentence of what you are about to do and why; after a result, one short sentence of what it achieved (or what failed and your fix). Keep it natural, no filler.
@@ -187,7 +212,14 @@ function baseSystem(ctx: Ctx, mode: "chat" | "agent", tools: string[]) {
   }
   if (ctx.flags.thinking) parts.push(`# THINKING MODE\nBefore answering, reason carefully step by step inside <think>...</think> tags (private scratchpad), then give the final answer after the closing tag.`);
   for (const s of ctx.activeSkills) parts.push(`# ACTIVE SKILL: /${s.name} — ${s.title}\n${s.instructions}`);
-  if (tools.length) parts.push(protocol(tools, ctx.mcpText, mode === "agent" ? ctx.allSkills.filter((s) => s.enabled) : []));
+  if (tools.length) {
+    // The provider sends the tools as real functions: the model calls them
+    // through that interface. Otherwise the XML protocol is used — it works
+    // with every model.
+    parts.push(ctx.nativeTools ? toolList(tools) : protocol(tools, ctx.mcpText, mode === "agent" ? ctx.allSkills.filter((s) => s.enabled) : []));
+    if (ctx.nativeTools && ctx.mcpText) parts.push(`# MCP CATALOG (call with mcp_call: server :: tool(args))\n${ctx.mcpText}`);
+    if (ctx.nativeTools && mode === "agent" && ctx.allSkills.some((s) => s.enabled)) parts.push(`# SKILL CATALOG (load_skill name)\n${ctx.allSkills.filter((s) => s.enabled).map((s) => `- ${s.name}: ${s.description}`).join("\n")}`);
+  }
   return parts.join("\n\n");
 }
 
@@ -197,43 +229,52 @@ interface ParsedTool {
   args: Record<string, string>;
   complete: boolean;
 }
-const BLOCK_PARAMS = new Set(["content", "diff", "command", "args", "task", "items", "text"]);
-export function parseToolBlock(s: string): ParsedTool | null {
-  const m = /^<tool name=["']?([\w.-]+)["']?>/.exec(s);
-  if (!m) return null;
-  let body = s.slice(m[0].length);
-  const end = body.indexOf("</tool>");
-  const complete = end >= 0;
-  if (complete) body = body.slice(0, end);
-  const args: Record<string, string> = {};
-  const clean = (tag: string, v: string) => (BLOCK_PARAMS.has(tag) ? v.replace(/^\r?\n/, "").replace(/\r?\n$/, "") : v.trim());
-  let i = 0;
-  for (;;) {
-    const re = /<([a-z_]+)>/g;
-    re.lastIndex = i;
-    const mm = re.exec(body);
-    if (!mm) break;
-    const tag = mm[1];
-    const start = mm.index + mm[0].length;
-    let close = -1;
-    let from = start;
-    for (;;) {
-      const c = body.indexOf(`</${tag}>`, from);
-      if (c < 0) break;
-      if (/^\s*(<[a-z_]+>|$)/.test(body.slice(c + tag.length + 3))) {
-        close = c;
-        break;
-      }
-      from = c + 1;
-    }
-    if (close < 0) {
-      args[tag] = clean(tag, body.slice(start));
-      break;
-    }
-    args[tag] = clean(tag, body.slice(start, close));
-    i = close + tag.length + 3;
-  }
-  return { name: m[1], args, complete };
+export { parseToolBlock };
+
+/* ───────────── Tool schemas (native tool calling) ───────────── */
+interface ToolParam {
+  type: "string" | "number" | "boolean";
+  desc: string;
+  required?: boolean;
+}
+/** The parameters of every tool — used when a provider supports native tool calls. */
+const TOOL_DEFS: Record<string, { desc: string; params: Record<string, ToolParam> }> = {
+  list_files: { desc: "List the files and folders of a directory of the workspace.", params: { path: { type: "string", desc: "Folder relative to the workspace root ('.' is the root)." }, recursive: { type: "string", desc: "'true' to list every file below the folder." } } },
+  read_file: { desc: "Read a text file of the workspace, optionally only a range of lines.", params: { path: { type: "string", desc: "File relative to the workspace root.", required: true }, start_line: { type: "number", desc: "The first line to read (1 = the beginning)." }, end_line: { type: "number", desc: "The last line to read." } } },
+  write_file: { desc: "Create a new file or replace a whole one. Always write the complete content.", params: { path: { type: "string", desc: "File relative to the workspace root.", required: true }, content: { type: "string", desc: "The complete content of the file.", required: true } } },
+  apply_patch: { desc: "Change an existing file with SEARCH/REPLACE blocks. The user approves the change.", params: { path: { type: "string", desc: "File relative to the workspace root.", required: true }, diff: { type: "string", desc: "The blocks, each as <<<<<<< SEARCH … ======= … >>>>>>> REPLACE.", required: true } } },
+  delete_path: { desc: "Delete a file or a folder of the workspace.", params: { path: { type: "string", desc: "What to delete, relative to the workspace root.", required: true } } },
+  move_path: { desc: "Rename or move a file or a folder.", params: { from: { type: "string", desc: "The current path.", required: true }, to: { type: "string", desc: "The new path.", required: true } } },
+  search_files: { desc: "Search the workspace for a regular expression.", params: { pattern: { type: "string", desc: "The regular expression to look for.", required: true }, path: { type: "string", desc: "Only search below this folder." }, include: { type: "string", desc: "Only files matching this pattern, e.g. *.tsx." } } },
+  run_command: { desc: "Run a shell command in the workspace terminal.", params: { command: { type: "string", desc: "The command line.", required: true }, cwd: { type: "string", desc: "The folder to run it in." }, background: { type: "string", desc: "'true' for a server that keeps running." }, timeout: { type: "number", desc: "Seconds to wait for the command." } } },
+  stop_process: { desc: "Stop a background process of the workspace.", params: { pid: { type: "number", desc: "The process id.", required: true } } },
+  web_search: { desc: "Search the web (free).", params: { query: { type: "string", desc: "What to look for.", required: true } } },
+  fetch_url: { desc: "Fetch a web page as text.", params: { url: { type: "string", desc: "The address of the page.", required: true } } },
+  update_plan: { desc: "Publish the live to-do plan of the user. One line per item, like '- [ ] do something'.", params: { items: { type: "string", desc: "The whole list, one item per line.", required: true } } },
+  load_skill: { desc: "Load the full instructions of a skill of the catalog.", params: { name: { type: "string", desc: "The name of the skill, without the slash.", required: true } } },
+  spawn_subagent: { desc: "Delegate a focused sub-task to an isolated sub-agent and get its report.", params: { role: { type: "string", desc: "explore, research, coder or reviewer." }, task: { type: "string", desc: "What the sub-agent should do.", required: true } } },
+  mcp_call: { desc: "Call a tool of one of the MCP servers of the catalog.", params: { server: { type: "string", desc: "The server of the catalog.", required: true }, tool: { type: "string", desc: "The tool of that server.", required: true }, args: { type: "string", desc: "The arguments of the tool as a JSON object." } } },
+  create_archive: { desc: "Zip files or folders of the workspace so the user can download them.", params: { paths: { type: "string", desc: "The folders or files to zip, one per line." }, name: { type: "string", desc: "The name of the archive." } } },
+  extract_archive: { desc: "Extract a .zip, .tar or .tgz of the workspace.", params: { path: { type: "string", desc: "The archive, relative to the workspace root.", required: true }, dest: { type: "string", desc: "Where to extract it." } } },
+  publish_site: { desc: "Publish a static folder of the workspace to a live URL.", params: { dir: { type: "string", desc: "The folder with the built site (it must contain index.html)." } } },
+};
+
+/** The tool list in the format the OpenAI-compatible API expects. */
+export function nativeToolSchema(names: string[]) {
+  return names
+    .filter((n) => TOOL_DEFS[n])
+    .map((n) => ({
+      type: "function",
+      function: {
+        name: n,
+        description: TOOL_DEFS[n].desc,
+        parameters: {
+          type: "object",
+          properties: Object.fromEntries(Object.entries(TOOL_DEFS[n].params).map(([k, v]) => [k, { type: v.type, description: v.desc }])),
+          required: Object.entries(TOOL_DEFS[n].params).filter(([, v]) => v.required).map(([k]) => k),
+        },
+      },
+    }));
 }
 
 function toolXml(name: string, args: Record<string, string>, maxArg = 100000) {
@@ -259,6 +300,8 @@ interface Ctx {
   vision: boolean;
   ctxWindow: number;
   compactSlack: number;
+  /** The provider sends the tools as real functions (the model proved it can). */
+  nativeTools: boolean;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -285,9 +328,33 @@ interface Turn {
   toolId?: string;
   finish: string;
   unclosed: boolean;
+  /** The tool calls the model sent with the native tool calling of the provider. */
+  native?: NativeCall[];
+}
+export interface NativeCall {
+  id: string;
+  name: string;
+  args: Record<string, string>;
 }
 
-async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boolean; sink: Sink; quiet?: boolean; onToolOpen?: (name: string) => string; onToolProgress?: (id: string, chars: number, tail: string) => void }): Promise<Turn> {
+/** Read the arguments of a native tool call (a JSON string). */
+function parseNativeArgs(raw: string): Record<string, string> {
+  const s = String(raw || "").trim();
+  if (!s) return {};
+  try {
+    const o = JSON.parse(s);
+    if (o && typeof o === "object") return normalizeArgs(o as Record<string, unknown>);
+  } catch {
+    /* not json */
+  }
+  // a model that answered with a loose list of key=value pairs
+  const args: Record<string, string> = {};
+  for (const m of s.matchAll(/["']?([\w.-]+)["']?\s*[:=]\s*"([^"]*)"/g)) args[m[1]] = m[2];
+  if (!Object.keys(args).length) for (const m of s.matchAll(/([\w.-]+)\s*=\s*'([^']*)'/g)) args[m[1]] = m[2];
+  return args;
+}
+
+async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boolean; sink: Sink; quiet?: boolean; toolNames?: string[]; native?: boolean; onToolOpen?: (name: string) => string; onToolProgress?: (id: string, chars: number, tail: string) => void }): Promise<Turn> {
   const { sink } = o;
   let full = "";
   let emitted = 0;
@@ -303,7 +370,13 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
   let usageSeen = false;
   let promptChars = 0;
   const MAXCONT = 80;
-  const markers = o.tools ? ["<tool name=", "<think>", "</think>"] : ["<think>", "</think>"];
+  // The markers a model can use to start a tool call. Every one of them hides
+  // the call from the answer and shows the tool card instead.
+  const TOOL_MARKERS = ["<tool name=", "<function=", "<tool_call>", "[TOOL_CALL]"];
+  const markers = o.tools ? [...TOOL_MARKERS, "<think>", "</think>"] : ["<think>", "</think>"];
+  // Native tool calling: used when the provider understands the "tools" field.
+  const toolSchema = o.native && o.tools && ctx.nativeTools && o.toolNames?.length ? nativeToolSchema(o.toolNames) : undefined;
+  const nativeCalls: NativeCall[] = [];
   const emitText = (s: string) => {
     if (!s || o.quiet) return;
     if (mode === "think") sink.think(s);
@@ -322,7 +395,7 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
       }
       if (best >= 0) {
         emitText(full.slice(emitted, best));
-        if (bm === "<tool name=") {
+        if (TOOL_MARKERS.includes(bm)) {
           toolStart = best;
           emitted = best;
         } else {
@@ -338,14 +411,19 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
     }
     if (toolStart >= 0) {
       if (!toolId) {
-        const h = /^<tool name=["']?([\w.-]+)["']?>/.exec(full.slice(toolStart, toolStart + 120));
-        if (h && o.onToolOpen) toolId = o.onToolOpen(h[1]);
+        // The card is created as soon as the name of the tool is known — a
+        // half-written name would show the wrong tool.
+        const h = /<tool\s+name\s*=\s*["']?([\w.-]+)|<function\s*=\s*([\w.-]+)|<tool_call\s*>|\[TOOL_CALL\]\s*([\w.-]+)/i.exec(full.slice(toolStart, toolStart + 160));
+        const guess = h ? h[1] || h[2] || h[3] : "";
+        if (guess && ALL_TOOLS.includes(guess) && o.onToolOpen) toolId = o.onToolOpen(guess);
       }
       if (toolId && o.onToolProgress && Date.now() - lastProg > 450) {
         lastProg = Date.now();
         o.onToolProgress(toolId, full.length - toolStart, full.slice(-1400));
       }
-      if (full.indexOf("</tool>", toolStart) >= 0) complete = true;
+      // The block is finished when its closing tag arrives.
+      const span = toolBlockSpan(full.slice(toolStart));
+      if (span && (span.style === "bracket" ? final : blockLooksClosed(full.slice(toolStart), span.style))) complete = true;
     }
   };
   let pending = "";
@@ -366,10 +444,13 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
   const restartCheck = () => {
     if (toolStart < 0) return;
     if (full.indexOf("</tool>", toolStart) >= 0) return;
-    const i2 = full.indexOf("<tool name=", toolStart + 12);
-    if (i2 > 0) {
-      log("info", "runner", "Model restarted its tool call during continuation — discarding the stale partial block");
-      full = full.slice(0, toolStart) + full.slice(i2);
+    for (const mk of TOOL_MARKERS) {
+      const i2 = full.indexOf(mk, toolStart + mk.length);
+      if (i2 > 0) {
+        log("info", "runner", "Model restarted its tool call during continuation — discarding the stale partial block");
+        full = full.slice(0, toolStart) + full.slice(i2);
+        return;
+      }
     }
   };
 
@@ -386,7 +467,7 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
     dedupe = cont > 0;
     pending = "";
     try {
-      for await (const ev of streamChat(ctx.ref, { messages: [{ role: "system", content: system }, ...reqMsgs], max_tokens: ctx.settings.maxOutputTokens ? Math.min(32768, ctx.settings.maxOutputTokens * 2 ** Math.floor(cont / 3)) : undefined, signal: ac.signal })) {
+      for await (const ev of streamChat(ctx.ref, { messages: [{ role: "system", content: system }, ...reqMsgs], max_tokens: ctx.settings.maxOutputTokens ? Math.min(32768, ctx.settings.maxOutputTokens * 2 ** Math.floor(cont / 3)) : undefined, tools: toolSchema, signal: ac.signal, onToolsUnsupported: () => { ctx.nativeTools = false; } })) {
         if (ev.k === "route") {
           if (!o.quiet) sink.emit({ t: "meta", model: { providerId: ev.p.id, providerName: ev.p.name, modelId: ev.m.id, ref: ctx.ref, label: ev.m.name || ev.m.id } });
         } else if (ev.k === "text") {
@@ -399,6 +480,16 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
         } else if (ev.k === "reasoning") {
           got = true;
           if (!o.quiet) sink.think(ev.d);
+        } else if (ev.k === "tool_calls") {
+          // The provider sent real tool calls — they are used as they are.
+          got = true;
+          for (const c of ev.calls) {
+            if (!c.name) continue;
+            nativeCalls.push({ id: c.id || `call_${nativeCalls.length + 1}`, name: c.name, args: parseNativeArgs(c.args) });
+          }
+          complete = true;
+          ac.abort();
+          break;
         } else if (ev.k === "finish") {
           finish = ev.reason;
           if (!o.quiet && ev.usage) {
@@ -440,7 +531,7 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
       }
       throw new Error("The model returned an empty response several times.");
     }
-    const unclosedTool = toolStart >= 0 && !complete;
+    const unclosedTool = toolStart >= 0 && !complete && !findToolCall(full.slice(toolStart), lastToolName(ctx));
     const oddFence = !o.tools && ((full.match(/```/g) || []).length % 2 === 1);
     if ((unclosedTool || oddFence) && stopRetries < 2 && cont < MAXCONT) {
       stopRetries++;
@@ -464,13 +555,63 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
   let fullTrim = full;
   if (toolStart >= 0) {
     text = full.slice(0, toolStart);
-    const endIdx = full.indexOf("</tool>", toolStart);
-    const block = endIdx >= 0 ? full.slice(toolStart, endIdx + 7) : full.slice(toolStart);
+    const span = toolBlockSpan(full.slice(toolStart));
+    const block = span ? full.slice(toolStart, toolStart + span.end) : full.slice(toolStart);
     fullTrim = full.slice(0, toolStart) + block;
-    const p = parseToolBlock(block);
-    if (p && p.complete) tool = p;
+    // The tolerant parser understands every format a model may use.
+    const p = parseToolBlock(block, lastToolName(ctx));
+    if (p) {
+      // A block that is not closed is still used when it can be read — many
+      // models leave the closing tag out.
+      const closed = p.complete || p.style === "function" || p.style === "argkv" || p.style === "json";
+      if (closed && p.name) {
+        tool = p;
+        // the card of the tool is created now that its name is known
+        if (!toolId && o.onToolOpen) toolId = o.onToolOpen(p.name);
+      }
+    }
   }
-  return { full: fullTrim, text, tool, toolId, finish, unclosed: toolStart >= 0 && !tool };
+  return { full: fullTrim, text, tool, toolId, finish, unclosed: toolStart >= 0 && !tool, native: nativeCalls.length ? nativeCalls : undefined };
+}
+
+/** The closing tag of a tool block. */
+function spanEndTag(style: string) {
+  if (style === "xml") return "</tool>";
+  if (style === "function") return "</function>";
+  if (style === "tool_call") return "</tool_call>";
+  return "";
+}
+
+/**
+ * Is the tool block finished? Most models close their block, some leave the
+ * closing tag out — then the block ends with the last parameter.
+ */
+function blockLooksClosed(tail: string, style: string): boolean {
+  if (style === "xml") return tail.includes("</tool>");
+  if (style === "tool_call") return /<\/tool_call\s*>/i.test(tail);
+  if (style === "function") {
+    if (/<\/function\s*>/i.test(tail)) return true;
+    // the parameters are complete when a line follows that is not a parameter
+    for (const line of tail.split(/\r?\n/).slice(1)) {
+      const l = line.trim();
+      if (!l) continue;
+      if (!/^<parameter\s*=/i.test(l)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** The tool that was used last in this chat — the fallback when a model forgets the name of its call. */
+function lastToolName(ctx: Ctx): string {
+  for (let i = ctx.chat.messages.length - 1; i >= 0; i--) {
+    const m = ctx.chat.messages[i];
+    for (let k = m.parts.length - 1; k >= 0; k--) {
+      const p = m.parts[k];
+      if (p.type === "tool" && p.name) return p.name;
+    }
+  }
+  return "";
 }
 
 function dedupeOverlap(full: string, add: string) {
@@ -482,7 +623,7 @@ function dedupeOverlap(full: string, add: string) {
 /* ───────────── History ───────────── */
 const trunc = (s: string, n: number) => (s.length > n ? s.slice(0, Math.floor(n * 0.7)) + `\n…[${s.length - n} chars truncated]…\n` + s.slice(-Math.floor(n * 0.25)) : s);
 
-function attachInfo(ctx: Ctx, atts: Att[] | undefined, inline: boolean): { text: string; images: string[] } {
+async function attachInfo(ctx: Ctx, atts: Att[] | undefined, inline: boolean): Promise<{ text: string; images: string[] }> {
   if (!atts?.length) return { text: "", images: [] };
   const lines: string[] = [];
   const images: string[] = [];
@@ -492,11 +633,11 @@ function attachInfo(ctx: Ctx, atts: Att[] | undefined, inline: boolean): { text:
     try {
       if (a.isImage || a.type?.startsWith("image/")) {
         if (ctx.vision) {
-          const abs = ws.resolveIn(ctx.project, a.path);
-          if (fs.statSync(abs).size < 6_000_000) images.push(`data:${a.type || mimeOf(abs)};base64,${fs.readFileSync(abs).toString("base64")}`);
+          const data = await ws.readBinary(ctx.project, a.path, 6_000_000);
+          if (data) images.push(`data:${a.type || mimeOf(a.path)};base64,${data.toString("base64")}`);
         }
       } else if (inline) {
-        const r = ws.readText(ctx.project, a.path, 60_000);
+        const r = await ws.readText(ctx.project, a.path, 60_000);
         if (!r.binary) lines.push("```\n" + r.content.slice(0, 40000) + "\n```");
       }
     } catch {
@@ -506,37 +647,59 @@ function attachInfo(ctx: Ctx, atts: Att[] | undefined, inline: boolean): { text:
   return { text: `\n\n[Attached files — saved in the workspace]\n${lines.join("\n")}`, images };
 }
 
-function buildHistory(ctx: Ctx, upto: number, agent: boolean): LlmMsg[] {
+async function buildHistory(ctx: Ctx, upto: number, agent: boolean): Promise<LlmMsg[]> {
   const out: LlmMsg[] = [];
   const msgs = ctx.chat.messages.slice(0, upto);
   const lastImgIdx = new Set(msgs.map((m, i) => (m.attachments?.some((a) => a.isImage) ? i : -1)).filter((i) => i >= 0).slice(-3));
-  msgs.forEach((m, idx) => {
+  for (let idx = 0; idx < msgs.length; idx++) {
+    const m = msgs[idx];
     if (m.role === "user") {
       const t = m.parts.map((p) => (p.type === "text" ? p.text : "")).join("\n");
-      const ai = attachInfo({ ...ctx, vision: ctx.vision && lastImgIdx.has(idx) }, m.attachments, !agent);
+      const ai = await attachInfo({ ...ctx, vision: ctx.vision && lastImgIdx.has(idx) }, m.attachments, !agent);
       const text = t + ai.text;
       out.push({ role: "user", content: ai.images.length ? [{ type: "text", text }, ...ai.images.map((u) => ({ type: "image_url", image_url: { url: u } }))] : text });
     } else {
       let acc = "";
+      // Native tool calls of one answer belong together: one assistant message
+      // with all the calls, then one result message per call.
+      let nativeGroup: Extract<Part, { type: "tool" }>[] = [];
+      const flushNative = () => {
+        if (!nativeGroup.length) return;
+        const calls = nativeGroup.filter((p) => p.meta?.callId).map((p) => ({ id: String(p.meta!.callId), type: "function" as const, function: { name: p.name, arguments: JSON.stringify(p.args || {}) } }));
+        if (calls.length) {
+          out.push({ role: "assistant", content: acc, tool_calls: calls });
+          acc = "";
+          for (const p of nativeGroup) out.push({ role: "tool", tool_call_id: String(p.meta!.callId), name: p.name, content: trunc(p.output || p.summary || "(no output)", idx < msgs.length - 3 ? 1500 : 6000) });
+        }
+        nativeGroup = [];
+      };
       for (const p of m.parts) {
-        if (p.type === "text") acc += p.text;
-        else if (p.type === "tool" && p.status !== "pending") {
+        if (p.type === "text") {
+          flushNative();
+          acc += p.text;
+        } else if (p.type === "tool" && p.status !== "pending") {
           const old = idx < msgs.length - 3;
+          if (p.meta?.native && p.meta?.callId) {
+            nativeGroup.push(p);
+            continue;
+          }
+          flushNative();
           acc += (acc ? "\n" : "") + toolXml(p.name, p.args, old ? 1200 : 20000);
           out.push({ role: "assistant", content: acc });
           out.push({ role: "user", content: `<tool_result name="${p.name}">\n${trunc(p.output || p.summary || "(no output)", old ? 1500 : 6000)}\n</tool_result>` });
           acc = "";
         }
       }
+      flushNative();
       if (m.status === "stopped" || m.status === "error") acc += `\n\n[This reply was interrupted${m.error ? `: ${m.error.slice(0, 160)}` : " by the user"}]`;
       if (acc.trim()) out.push({ role: "assistant", content: acc });
     }
-  });
-  // merge same-role neighbours
+  }
+  // merge same-role neighbours (tool results and native calls stay untouched)
   const merged: LlmMsg[] = [];
   for (const m of out) {
     const last = merged[merged.length - 1];
-    if (last && last.role === m.role && typeof last.content === "string" && typeof m.content === "string") last.content += "\n\n" + m.content;
+    if (last && last.role === m.role && last.role !== "tool" && !last.tool_calls && !m.tool_calls && typeof last.content === "string" && typeof m.content === "string") last.content += "\n\n" + m.content;
     else merged.push({ ...m });
   }
   while (merged.length && merged[0].role !== "user") merged.shift();
@@ -648,15 +811,15 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
       const p = needProject();
       const rel = a.path || ".";
       if (a.recursive === "true") {
-        const files = ws.walk(p, rel, { maxFiles: 400, maxDepth: 6 });
+        const files = await ws.walk(p, rel, { maxFiles: 400, maxDepth: 6 });
         return { output: files.join("\n") || "(empty)", summary: `${files.length} files` };
       }
-      const e = ws.listDir(p, rel);
+      const e = await ws.listDir(p, rel);
       return { output: e.map((x) => (x.dir ? x.name + "/" : `${x.name} (${x.size}b)`)).join("\n") || "(empty directory)", summary: `${e.length} entries` };
     }
     case "read_file": {
       const p = needProject();
-      const r = ws.readText(p, need(a, "path"), 3_000_000);
+      const r = await ws.readText(p, need(a, "path"), 3_000_000);
       if (r.binary) return { output: `Binary file (${r.size} bytes) — cannot display.` };
       const lines = r.content.split("\n");
       const s = Math.max(1, parseInt(a.start_line) || 1);
@@ -673,12 +836,12 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
       const p = needProject();
       const path = need(a, "path");
       const content = a.content ?? "";
-      const existing = ws.exists(p, path);
+      const existing = await ws.exists(p, path);
       if (existing) {
-        const old = ws.readText(p, path, 2_000_000);
+        const old = await ws.readText(p, path, 2_000_000);
         if (!(await approval(ctx, id, "edit", `Overwrite ${path}`, ws.miniDiff(old.content, content)))) return { output: "User denied this change. Ask what they want instead.", error: true, summary: "denied" };
       } else if (!(await approval(ctx, id, "write-new", `Create ${path}`, `+ ${content.split("\n").slice(0, 40).join("\n+ ")}`))) return { output: "User denied creating this file.", error: true, summary: "denied" };
-      ws.writeText(p, path, content);
+      await ws.writeText(p, path, content);
       sink.emit({ t: "fs", path });
       const n = content.split("\n").length;
       return { output: `${existing ? "Updated" : "Created"} ${path} (${n} lines, ${content.length} bytes).`, summary: `${existing ? "Updated" : "Created"} · ${n} lines` };
@@ -686,12 +849,12 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
     case "apply_patch": {
       const p = needProject();
       const path = need(a, "path");
-      if (!ws.exists(p, path)) return { output: `File not found: ${path}. Use write_file to create it.`, error: true };
-      const old = ws.readText(p, path, 3_000_000);
+      if (!(await ws.exists(p, path))) return { output: `File not found: ${path}. Use write_file to create it.`, error: true };
+      const old = await ws.readText(p, path, 3_000_000);
       const r = ws.applyDiff(old.content, need(a, "diff"));
       if (r.errors.length && !r.applied) return { output: r.errors.join("\n"), error: true, summary: "no match" };
       if (!(await approval(ctx, id, "edit", `Patch ${path}`, ws.miniDiff(old.content, r.content)))) return { output: "User denied this patch. Ask what they want instead.", error: true, summary: "denied" };
-      ws.writeText(p, path, r.content);
+      await ws.writeText(p, path, r.content);
       sink.emit({ t: "fs", path });
       return { output: `Patched ${path}: ${r.applied} block(s) applied.${r.errors.length ? "\nWarnings:\n" + r.errors.join("\n") : ""}`, summary: `${r.applied} block(s) applied`, error: false };
     }
@@ -699,20 +862,20 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
       const p = needProject();
       const path = need(a, "path");
       if (!(await approval(ctx, id, "delete", `Delete ${path}`))) return { output: "User denied deletion.", error: true, summary: "denied" };
-      ws.removePath(p, path);
+      await ws.removePath(p, path);
       sink.emit({ t: "fs", path });
       return { output: `Deleted ${path}`, summary: "Deleted" };
     }
     case "move_path": {
       const p = needProject();
       if (!(await approval(ctx, id, "write-new", `Move ${a.from} → ${a.to}`))) return { output: "User denied.", error: true, summary: "denied" };
-      ws.movePath(p, need(a, "from"), need(a, "to"));
+      await ws.movePath(p, need(a, "from"), need(a, "to"));
       sink.emit({ t: "fs" });
       return { output: `Moved ${a.from} → ${a.to}`, summary: "Moved" };
     }
     case "search_files": {
       const p = needProject();
-      const r = ws.grep(p, need(a, "pattern"), a.path || "", a.include || "");
+      const r = await ws.grep(p, need(a, "pattern"), a.path || "", a.include || "");
       return { output: r.join("\n") || "No matches.", summary: `${r.length} matches` };
     }
     case "run_command": {
@@ -804,7 +967,7 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
     case "create_archive": {
       const p = needProject();
       const paths = (a.paths || ".").split("\n").map((s) => s.trim()).filter(Boolean);
-      const r = ws.createArchive(p, paths, a.name || "archive");
+      const r = await ws.createArchive(p, paths, a.name || "archive");
       sink.emit({ t: "file", part: { type: "file", path: r.rel, name: r.rel.split("/").pop()!, size: r.size, projectId: p.id } });
       sink.emit({ t: "fs", path: r.rel });
       return { output: `Created ${r.rel} (${r.entries} entries, ${Math.round(r.size / 1024)} KB). The user can download it from the chat.`, summary: `${r.entries} files · ${Math.round(r.size / 1024)} KB` };
@@ -817,7 +980,7 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
     }
     case "publish_site": {
       const p = needProject();
-      const url = ws.publishDir(p, a.dir || ".", ws.slugify(p.name));
+      const url = await ws.publishDir(p, a.dir || ".", ws.slugify(p.name));
       return { output: `Published → ${url} (relative to this app's origin).`, summary: url };
     }
     default:
@@ -837,8 +1000,29 @@ async function runSubAgent(ctx: Ctx, role: string, task: string, parentId: strin
   let last = "";
   for (let i = 0; i < 40; i++) {
     msgs = await maybeCompact(sub, system, msgs);
-    const turn = await llmTurn(sub, system, msgs, { tools: true, sink: quietSink, quiet: true });
+    const turn = await llmTurn(sub, system, msgs, { tools: true, native: true, toolNames: tools, sink: quietSink, quiet: true });
     last = turn.text.trim() || last;
+    if (turn.native?.length) {
+      const calls = turn.native;
+      const outs: { id: string; name: string; output: string }[] = [];
+      for (const call of calls) {
+        log2(`→ ${call.name} ${(call.args.path || call.args.command || call.args.query || call.args.url || "").slice(0, 100)}`);
+        if (!tools.includes(call.name)) {
+          outs.push({ id: call.id, name: call.name, output: `Tool not permitted for role ${role}. Allowed: ${tools.join(", ")}` });
+          continue;
+        }
+        let res;
+        try {
+          res = await execTool(sub, { name: call.name, args: call.args, complete: true }, parentId);
+        } catch (e) {
+          res = { output: "Error: " + errMsg(e), error: true };
+        }
+        outs.push({ id: call.id, name: call.name, output: res.output });
+      }
+      msgs.push({ role: "assistant", content: turn.text || "", tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args) } })) });
+      for (const o of outs) msgs.push({ role: "tool", tool_call_id: o.id, name: o.name, content: trunc(o.output, 8000) });
+      continue;
+    }
     if (!turn.tool) break;
     log2(`→ ${turn.tool.name} ${(turn.tool.args.path || turn.tool.args.command || turn.tool.args.query || turn.tool.args.url || "").slice(0, 100)}`);
     if (!tools.includes(turn.tool.name)) {
@@ -903,8 +1087,11 @@ async function agentMain(ctx: Ctx) {
     ctx.mcpText = await Promise.race([mcpCatalogText(), sleep(45000).then(() => "")]).catch(() => "");
   }
   const tools = agent ? ALL_TOOLS.filter((t) => ctx.project || !WORKSPACE_TOOLS.has(t)) : [];
-  const system = baseSystem(ctx, agent ? "agent" : "chat", tools) + (agent && !ctx.project ? "\n\n# NO WORKSPACE\nThis deployment has no local file system, so you cannot read or write files and cannot run commands. Say so plainly when a task needs them, and complete everything else with the tools you have." : "");
-  let msgs = buildHistory(ctx, lastIdx, agent);
+  const noWorkspace = agent && !ctx.project ? "\n\n# NO WORKSPACE\nThis deployment has no local file system, so you cannot read or write files and cannot run commands. Say so plainly when a task needs them, and complete everything else with the tools you have." : "";
+  // The prompt is built again on every iteration: when a provider refuses the
+  // native tool calls, the run switches to the XML protocol of Lumivane.
+  const makeSystem = () => baseSystem(ctx, agent ? "agent" : "chat", tools) + noWorkspace;
+  let msgs = await buildHistory(ctx, lastIdx, agent);
   if (!msgs.length || msgs[msgs.length - 1].role !== "user") msgs.push({ role: "user", content: "Continue." });
   if (flags.web && !agent && ctx.settings.searchEnabled) {
     const extra = await webContext(ctx, userText.replace(/^\/\S+\s*/, "").slice(0, 300) || userText);
@@ -918,9 +1105,12 @@ async function agentMain(ctx: Ctx) {
   let nudges = 0;
   for (let iter = 0; iter < maxIter; iter++) {
     if (ctx.signal.aborted) throw new Error("aborted");
+    const system = makeSystem();
     msgs = await maybeCompact(ctx, system, msgs);
     const turn = await llmTurn(ctx, system, msgs, {
       tools: agent,
+      native: agent,
+      toolNames: tools,
       sink,
       onToolOpen: (name) => {
         const id = store.uid("t_");
@@ -929,6 +1119,36 @@ async function agentMain(ctx: Ctx) {
       },
       onToolProgress: (id, chars, tail) => sink.emit({ t: "tool_up", id, patch: { meta: { streamed: chars, tail } } }),
     });
+    /* ── native tool calls (the provider sent real tool_calls) ── */
+    if (turn.native?.length) {
+      const calls = turn.native;
+      const results: { id: string; name: string; output: string }[] = [];
+      for (const call of calls) {
+        const id = store.uid("t_");
+        sink.emit({ t: "tool", part: { type: "tool", id, name: call.name, args: call.args, status: "running" } });
+        sink.emit({ t: "tool_up", id, patch: { args: call.args, meta: { native: true, callId: call.id, tail: null, streamed: null } } });
+        const t0 = Date.now();
+        let res: { output: string; summary?: string; error?: boolean };
+        try {
+          res = await execTool(ctx, { name: call.name, args: call.args, complete: true }, id);
+        } catch (e) {
+          if (ctx.signal.aborted) throw e;
+          res = { output: "Error: " + errMsg(e), error: true, summary: errMsg(e).slice(0, 80) };
+          log("warn", "agent", `Tool ${call.name} failed`, errMsg(e));
+        }
+        const denied = res.summary === "denied";
+        sink.emit({ t: "tool_up", id, patch: { status: denied ? "denied" : res.error ? "error" : "done", summary: res.summary, ms: Date.now() - t0, ...(call.name === "run_command" ? {} : { output: trunc(res.output, 30000) }) } });
+        if (call.name === "run_command" && res.output) sink.emit({ t: "tool_up", id, patch: { output: trunc(res.output.replace(/\x1b\[[0-9;]*m/g, ""), 30000) } });
+        results.push({ id: call.id, name: call.name, output: res.output });
+      }
+      msgs.push({
+        role: "assistant",
+        content: turn.text || "",
+        tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args) } })),
+      });
+      for (const r of results) msgs.push({ role: "tool", tool_call_id: r.id, name: r.name, content: trunc(r.output, 12000) });
+      continue;
+    }
     if (!turn.tool) {
       if (turn.toolId) sink.emit({ t: "tool_up", id: turn.toolId, patch: { status: "error", output: "The tool call was cut off and never closed." } });
       if (agent && turn.unclosed && iter < maxIter - 1) {
@@ -976,11 +1196,11 @@ async function autosaveBlocks(ctx: Ctx, text: string) {
   for (const b of blocks) {
     const id = store.uid("t_");
     const path = b.filename!;
-    const exists = ws.exists(project, path);
+    const exists = await ws.exists(project, path);
     ctx.sink.emit({ t: "tool", part: { type: "tool", id, name: "save_code_block", args: { path }, status: "running" } });
     try {
       if (exists) {
-        const old = ws.readText(project, path, 2_000_000).content;
+        const old = (await ws.readText(project, path, 2_000_000)).content;
         if (old === b.code) {
           ctx.sink.emit({ t: "tool_up", id, patch: { status: "done", summary: "Already up to date" } });
           continue;
@@ -990,7 +1210,7 @@ async function autosaveBlocks(ctx: Ctx, text: string) {
           continue;
         }
       }
-      ws.writeText(project, path, b.code + "\n");
+      await ws.writeText(project, path, b.code + "\n");
       ctx.sink.emit({ t: "fs", path });
       ctx.sink.emit({ t: "tool_up", id, patch: { status: "done", summary: exists ? "Updated in workspace" : "Saved to workspace" } });
     } catch (e) {
@@ -1005,6 +1225,8 @@ export interface StartOpts {
   user?: { text: string; attachments?: Att[] };
   ref?: string;
   flags: Flags;
+  /** Continue an interrupted answer instead of asking something new. */
+  resume?: boolean;
 }
 
 export async function startRun(opts: StartOpts): Promise<Run> {
@@ -1015,6 +1237,18 @@ export async function startRun(opts: StartOpts): Promise<Run> {
   const settings = await store.getSettings();
   const skills = await listSkills();
   let activeNames = new Set(chat.activeSkills || []);
+  if (opts.resume) {
+    // The continuation of an interrupted answer: the model keeps writing where
+    // it stopped. The message it gets is not shown in the conversation.
+    chat.messages.push({
+      id: store.uid("m_"),
+      role: "user",
+      parts: [{ type: "text", text: "Continue exactly from where your previous answer stopped. Do not repeat what was already written, do not restart, and do not apologise — just continue." }],
+      createdAt: Date.now(),
+      flags: opts.flags,
+      hidden: true,
+    });
+  }
   if (opts.user) {
     const text = opts.user.text;
     const sm = /^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/i.exec(text.trim());
@@ -1057,6 +1291,10 @@ async function execute(run: Run, settings: Settings, skills: Skill[], ref: strin
   const ctx: Ctx = {
     run, chat: run.chat, settings, ref, flags, sink, allowAll: false, depth: 0, allSkills: skills, activeSkills, mcpText: "", plan: [], signal: run.ac.signal,
     vision: first ? first.m.vision !== false : true,
+    // Native tool calling is only used when the model proved that it can call
+    // tools that way (the capability test). Every other model uses the XML
+    // protocol of Lumivane, which works everywhere.
+    nativeTools: !!first?.m.tested?.tools,
     ctxWindow: first?.m.contextWindow || settings.contextWindow,
     compactSlack: 1,
   };

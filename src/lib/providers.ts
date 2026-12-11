@@ -144,7 +144,21 @@ export async function jsonFetch(url: string, init: RequestInit & { timeoutMs?: n
 }
 
 /* ───────────── Models ───────────── */
-export async function fetchModels(p: Provider): Promise<ModelInfo[]> {
+/** Read the model array out of the many shapes a provider may answer with. */
+function modelArray(j: unknown): unknown[] {
+  if (Array.isArray(j)) return j;
+  if (j && typeof j === "object") {
+    const o = j as Record<string, unknown>;
+    for (const k of ["data", "models", "result", "items", "list"]) {
+      if (Array.isArray(o[k])) return o[k] as unknown[];
+    }
+    // Ollama: { models: [{ name, model }] }
+    if (o.models && typeof o.models === "object") return [];
+  }
+  return [];
+}
+
+export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string) => void }): Promise<ModelInfo[]> {
   const existing = new Map(p.models.map((m) => [m.id, m]));
   const out: ModelInfo[] = [];
   const push = (id: string, raw?: Record<string, unknown>, force?: Partial<ModelInfo>) => {
@@ -153,26 +167,47 @@ export async function fetchModels(p: Provider): Promise<ModelInfo[]> {
     const base = mkModel(id, raw);
     out.push({ ...base, ...(force || {}), ...(prev ? { enabled: prev.enabled, singleAttempt: prev.singleAttempt, tested: prev.tested, custom: prev.custom, contextWindow: prev.contextWindow ?? base.contextWindow, maxOutput: prev.maxOutput } : {}) });
   };
-  if (p.endpoints.models) {
-    const { res, json, text } = await jsonFetch(resolveUrl(p, p.endpoints.models), { headers: authHeaders(p), timeoutMs: 25000 });
-    if (!res.ok) throw new UpstreamError(res.status, text);
-    const j = json as Record<string, unknown> | unknown[] | null;
-    const arr: unknown[] = Array.isArray(j) ? j : Array.isArray((j as Record<string, unknown>)?.data) ? ((j as Record<string, unknown>).data as unknown[]) : Array.isArray((j as Record<string, unknown>)?.models) ? ((j as Record<string, unknown>).models as unknown[]) : [];
-    for (const it of arr) {
-      if (typeof it === "string") push(it);
-      else if (it && typeof it === "object") {
-        const o = it as Record<string, unknown>;
-        const id = String(o.id || o.name || o.model || "");
-        const force: Partial<ModelInfo> = {};
-        if (p.modelsKind === "pollinations") {
-          if (Array.isArray(o.output_modalities) && (o.output_modalities as string[]).includes("image")) force.kinds = ["image"];
-          force.tools = !!o.tools;
-          force.vision = !!o.vision;
-          force.reasoning = !!o.reasoning;
-        }
-        push(id, o, force);
+  // A provider without a models endpoint is probed on the two usual paths, so
+  // "Fetch models" works for every provider and not only for the ones whose
+  // endpoint happens to be configured.
+  const candidates = p.endpoints.models ? [p.endpoints.models] : ["/models", "/v1/models"];
+  let lastError: unknown = null;
+  let fetched = false;
+  for (const ep of candidates) {
+    if (!ep) continue;
+    try {
+      const { res, json, text } = await jsonFetch(resolveUrl(p, ep), { headers: authHeaders(p), timeoutMs: 25000 });
+      if (!res.ok) {
+        lastError = new UpstreamError(res.status, text);
+        continue;
       }
+      const arr = modelArray(json);
+      for (const it of arr) {
+        if (typeof it === "string") push(it);
+        else if (it && typeof it === "object") {
+          const o = it as Record<string, unknown>;
+          const id = String(o.id || o.name || o.model || "");
+          const force: Partial<ModelInfo> = {};
+          if (p.modelsKind === "pollinations") {
+            if (Array.isArray(o.output_modalities) && (o.output_modalities as string[]).includes("image")) force.kinds = ["image"];
+            force.tools = !!o.tools;
+            force.vision = !!o.vision;
+            force.reasoning = !!o.reasoning;
+          }
+          push(id, o, force);
+        }
+      }
+      fetched = true;
+      opts?.onEndpoint?.(ep);
+      break;
+    } catch (e) {
+      lastError = e;
     }
+  }
+  if (!fetched && lastError) {
+    const e = lastError as UpstreamError;
+    if (e instanceof UpstreamError && (e.status === 401 || e.status === 403)) throw new UpstreamError(e.status, e.body, `The API key was rejected (HTTP ${e.status}). Check the key of ${p.name}.`);
+    throw e;
   }
   if (p.id === "pollinations") {
     try {

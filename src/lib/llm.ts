@@ -87,18 +87,20 @@ export async function fetchUpstream(r: Resolved, body: Record<string, unknown>, 
   const url = resolveUrl(r.p, r.p.endpoints.chat);
   const payload: Record<string, unknown> = { ...(r.p.extraBody || {}), ...body, model: r.m.id, stream };
   const doFetch = async (pl: Record<string, unknown>) => {
-    const ac = new AbortController();
-    const onAbort = () => ac.abort(signal?.reason);
-    signal?.addEventListener("abort", onAbort);
-    const t = setTimeout(() => ac.abort(new Error(`No response headers within ${connectMs / 1000}s`)), connectMs);
+    // The timeout only guards the answer headers; the body may stream for
+    // minutes. The caller's signal stays connected to the body, so stopping
+    // a run really stops the stream.
+    const timeout = new AbortController();
+    const t = setTimeout(() => timeout.abort(new Error(`No response headers within ${connectMs / 1000}s`)), connectMs);
+    const sig = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
     try {
-      return await fetch(url, { method: "POST", headers: { ...authHeaders(r.p), accept: stream ? "text/event-stream" : "application/json" }, body: JSON.stringify(pl), signal: ac.signal });
+      const res = await fetch(url, { method: "POST", headers: { ...authHeaders(r.p), accept: stream ? "text/event-stream" : "application/json" }, body: JSON.stringify(pl), signal: sig });
+      clearTimeout(t);
+      return res;
     } catch (e) {
+      clearTimeout(t);
       if (signal?.aborted) throw e;
       throw new UpstreamError(0, errMsg(e), `Network error: ${errMsg(e)}`);
-    } finally {
-      clearTimeout(t);
-      signal?.removeEventListener("abort", onAbort);
     }
   };
   let res = await doFetch(payload);
@@ -191,12 +193,21 @@ async function* sseLines(res: Response, idleMs: number, ac: AbortController): As
 }
 
 export interface ChatReq {
-  messages: { role: string; content: unknown }[];
+  messages: { role: string; content: unknown; tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[]; tool_call_id?: string; name?: string }[];
   temperature?: number;
   max_tokens?: number;
   tools?: unknown[];
   signal?: AbortSignal;
   reasoning_effort?: string;
+  /** Called when the provider refused the tools — the caller switches to its own tool protocol. */
+  onToolsUnsupported?: () => void;
+}
+
+/** Does this error mean "this provider does not accept tools"? */
+function toolsUnsupported(e: unknown): boolean {
+  if (!(e instanceof UpstreamError)) return false;
+  if (e.status !== 400 && e.status !== 404 && e.status !== 422) return false;
+  return /tool|function|tools are not|not support/i.test(e.body || "") && /support|not allowed|invalid|unknown|unrecognized|not permitted|unsupported|must be/i.test(e.body || "");
 }
 
 /** Stream a chat completion through the target chain. Only falls back before the first output event. */
@@ -206,9 +217,14 @@ export async function* streamChat(ref: string, req: ChatReq): AsyncGenerator<Llm
   if (!targets.length) throw new Error(`No enabled model available for '${ref}'. Enable a provider/model in Providers, or set a default.`);
   const fails: string[] = [];
   const idleMs = Math.max(20, settings.idleTimeoutSec) * 1000;
+  // Some providers reject a request that carries "tools". The agent then falls
+  // back to its own text protocol, so the run continues instead of failing.
+  let tools = req.tools;
+  let droppedTools = false;
   for (const r of targets) {
     const n = attemptsFor(r, settings);
-    for (let attempt = 0; attempt < n; attempt++) {
+    let attempt = 0;
+    while (attempt < n) {
       if (req.signal?.aborted) throw new Error("aborted");
       let emitted = false;
       const ac = new AbortController();
@@ -218,7 +234,7 @@ export async function* streamChat(ref: string, req: ChatReq): AsyncGenerator<Llm
         const body: Record<string, unknown> = { messages: req.messages };
         if (req.temperature != null) body.temperature = req.temperature;
         if (req.max_tokens) body.max_tokens = req.max_tokens;
-        if (req.tools) body.tools = req.tools;
+        if (tools) body.tools = tools;
         if (req.reasoning_effort) body.reasoning_effort = req.reasoning_effort;
         const res = await fetchUpstream(r, body, true, ac.signal);
         yield { k: "route", p: r.p, m: r.m };
@@ -282,13 +298,22 @@ export async function* streamChat(ref: string, req: ChatReq): AsyncGenerator<Llm
         return;
       } catch (e) {
         if (req.signal?.aborted) throw new Error("aborted");
+        // The provider does not know the "tools" field → run without it.
+        if (tools && !droppedTools && !emitted && toolsUnsupported(e)) {
+          droppedTools = true;
+          tools = undefined;
+          req.onToolsUnsupported?.();
+          log("info", "router", `${r.p.name} does not accept native tool calls — using the text tool protocol instead`);
+          continue;
+        }
         const msg = errMsg(e);
         if (emitted) throw new StreamBroken(`${r.p.name}/${r.m.id}: ${msg}`);
         fails.push(`${r.p.name} / ${r.m.id}: ${msg.slice(0, 260)}`);
         log("warn", "router", `Attempt ${attempt + 1}/${n} failed → ${r.p.name} / ${r.m.id}`, msg);
         const retryable = !(e instanceof UpstreamError) || e.retryable;
+        attempt++;
         if (!retryable) break;
-        await sleep(700 * (attempt + 1));
+        await sleep(700 * attempt);
       } finally {
         req.signal?.removeEventListener("abort", onAbort);
       }
