@@ -341,7 +341,9 @@ export default function Studio() {
     setEnh(true);
     try {
       setPrompt((await api<{ prompt: string }>("/media/enhance", { method: "POST", body: { prompt, kind: mode } })).prompt);
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`The prompt could not be improved: ${(e as Error)?.message || e}`, "err");
+    }
     setEnh(false);
   };
 
@@ -370,7 +372,9 @@ export default function Studio() {
       }
       setSeq(false);
       setCompareWith(null);
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`The generation failed: ${(e as Error)?.message || e}`, "err");
+    }
     setBusy(false);
   };
 

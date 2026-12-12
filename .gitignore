@@ -10,6 +10,8 @@ build/
 desktop/node_modules/
 desktop/dist/
 desktop/app/
+# the local connector is copied here by scripts/desktop/build.sh
+desktop/bridge.js
 
 # local data (settings, chats, providers, generated media)
 db/store/

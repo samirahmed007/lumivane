@@ -1,6 +1,6 @@
 {
   "name": "lumivane-desktop",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "Lumivane desktop shell with system tray (by Samir Uddin Ahmed)",
   "main": "main.js",
   "author": "Samir Uddin Ahmed",

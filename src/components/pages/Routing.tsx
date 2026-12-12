@@ -78,7 +78,9 @@ export default function Routing() {
       setEdit(null);
       toast("Combo saved");
       combos.reload(true);
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`The combo was not saved: ${(e as Error)?.message || e}`, "err");
+    }
     setSaving(false);
   };
   return (

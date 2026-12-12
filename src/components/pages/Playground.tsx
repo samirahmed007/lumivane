@@ -306,7 +306,9 @@ export default function Playground() {
       setWsOpen(true);
       setFlags({ ...flags, agent: true });
       toast(`Local folder attached: ${p.name} — Agent mode enabled`);
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`The folder was not attached: ${(e as Error)?.message || e}`, "err");
+    }
   };
 
   const startRun = async (id: string, text?: string, attachments?: PendingAtt[], opts?: { resume?: boolean; flags?: Flags }) => {

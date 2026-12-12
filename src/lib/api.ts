@@ -789,7 +789,15 @@ on("POST", "/terminal/:pid/exec", async (c) => {
   const p = await proj(c.p.pid);
   const b = (await c.body()) as { command: string; background?: boolean };
   if (ws.isDangerous(b.command)) throw bad("Refused: destructive command");
-  void ws.runCommand(p, b.command, { background: b.background, timeoutSec: 3600 });
+  const run = ws.runCommand(p, b.command, { background: b.background, timeoutSec: 3600 });
+  if (isServerless()) {
+    // A serverless function may only be put to sleep when nothing is running:
+    // the command is awaited so that it is not killed in the middle. A
+    // background command (a dev server) only holds the function for a while.
+    await Promise.race([run.catch(() => undefined), new Promise((r) => setTimeout(r, 240_000))]);
+    return { ok: true };
+  }
+  void run;
   return { ok: true };
 });
 on("POST", "/terminal/:pid/kill", async (c) => {

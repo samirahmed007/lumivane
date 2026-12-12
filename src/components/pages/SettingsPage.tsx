@@ -160,7 +160,9 @@ export default function SettingsPage() {
     try {
       setData(await api<Settings>("/settings", { method: "PUT", body: s }));
       toast("Settings saved");
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`The settings were not saved: ${(e as Error)?.message || e}`, "err");
+    }
     setSaving(false);
   };
   return (

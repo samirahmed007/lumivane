@@ -17,8 +17,8 @@ const CATS: { id: ProviderCategory; label: string; hint: string; dot: string }[]
 const catBadge = (c: string) => (c === "free-nokey" ? <span className="badge badge-ok">free · no key</span> : c === "free-key" ? <span className="badge badge-cy">free tier · key</span> : c === "paid" ? <span className="badge badge-warn">api key</span> : c === "local" ? <span className="badge">local</span> : <span className="badge badge-acc">custom</span>);
 const kindIcon = (k: string) => (k === "image" ? <ImageIcon className="size-3" /> : k === "video" ? <Video className="size-3" /> : k === "chat" ? <MessageSquare className="size-3" /> : null);
 
-function parseJson(s: string, what: string): Record<string, unknown> | undefined {
-  if (!s.trim()) return undefined;
+function parseJson(s: string | undefined | null, what: string): Record<string, unknown> | undefined {
+  if (!s || !s.trim()) return undefined;
   try {
     return JSON.parse(s);
   } catch {
@@ -332,7 +332,10 @@ function ProviderDetail({ p, reload, drafts, setDrafts, onDeleted }: { p: Provid
     setBusy(name);
     try {
       await fn();
-    } catch { /* logged */ }
+    } catch (e) {
+      // A failure must be visible — otherwise a button looks broken.
+      toast(`${name === "save" ? "Saving" : name === "fetch" ? "Fetching the models" : name === "detect" ? "Detecting the endpoints" : name}: ${(e as Error)?.message || e}`, "err");
+    }
     setBusy("");
   };
   const discard = () => setDrafts((x) => ({ ...x, [p.id]: { base, d: base } }));
@@ -557,12 +560,22 @@ export default function Providers() {
       const body = fromDraft(d);
       const p = await api<Provider>("/providers", { method: "POST", body: { ...body, requiresKey: !!body.apiKey, enabled: true } });
       setAdding(false);
-      toast("Provider created — detecting endpoints & fetching models…", "info");
+      toast("Provider created — detecting the endpoints and fetching the models…", "info");
       await api(`/providers/${p.id}/detect`, { method: "POST", silent: true }).catch(() => undefined);
-      await api(`/providers/${p.id}/fetch-models`, { method: "POST" }).catch(() => undefined);
+      try {
+        const r = await api<Provider>(`/providers/${p.id}/fetch-models`, { method: "POST" });
+        const n = Array.isArray(r?.models) ? r.models.length : 0;
+        toast(n ? `Provider created — ${n} model${n === 1 ? "" : "s"} fetched` : "Provider created — the provider answered, but it has no models", n ? "ok" : "info");
+      } catch (e) {
+        // The provider is there — only the model list is missing. Say what is wrong.
+        toast(`The provider was created, but the models could not be fetched: ${(e as Error)?.message || e}`, "err");
+      }
       setPicked(p.id);
       reload();
-    } catch { /* logged */ }
+    } catch (e) {
+      // The reason is shown — a silent failure would look like a broken button.
+      toast(`The provider was not created: ${(e as Error)?.message || e}`, "err");
+    }
     setBusy(false);
   };
 

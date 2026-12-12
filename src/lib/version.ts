@@ -1,6 +1,6 @@
 export const APP_NAME = "Lumivane";
 export const APP_TAGLINE = "AI Gateway · Agent Studio · Media Studio";
-export const APP_VERSION = "2.7.0";
+export const APP_VERSION = "2.8.0";
 export const APP_AUTHOR = "Samir Uddin Ahmed";
 
 export interface ChangelogEntry {
@@ -11,6 +11,21 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "2.8.0",
+    date: "2026-12-12",
+    title: "Custom providers really work · the agent works with more models",
+    items: [
+      "Fixed: the button “Create & auto-configure” of a custom provider did nothing — the form was read before it was sent and the error was swallowed. The provider is now created, the endpoints are detected, the models are fetched, and the result is reported (with the reason when it fails).",
+      "Fixed: a failure in the providers, the routing, the skills, the MCP, the settings and the media studio was silently ignored. Every error is now shown to the user.",
+      "The agent works with many more models: the tool list in the prompt is short and clear, and the reminder to call a tool stands at the end of the prompt. Verified with APIsFreeLLM (free-ai) and Pollinations (openai-fast) — write, read and list really run.",
+      "Fixed: “npm install” and other commands failed in the cloud with “ENOENT: mkdir '/home/…'”. The container now has a writable home and cache folder, so the tools work.",
+      "The commands of the cloud wait for their result, so they are no longer killed half way, and the functions of the deployment may run up to 300 seconds.",
+      "The agent is told when the workspace lives in the cloud: the packages do not survive there, the local connector is needed for a real build.",
+      "The desktop app ships the local connector and starts it when it is configured.",
+      "Version 2.8.0 across the project.",
+    ],
+  },
   {
     version: "2.7.0",
     date: "2026-12-11",

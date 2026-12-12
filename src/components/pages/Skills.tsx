@@ -26,7 +26,9 @@ export default function Skills() {
       toast(`Imported ${r.length} skill(s): ${r.map((s) => "/" + s.name).join(", ")}`);
       setUrl("");
       reload(true);
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`The skills were not imported: ${(e as Error)?.message || e}`, "err");
+    }
     setBusy(false);
   };
   const save = async () => {

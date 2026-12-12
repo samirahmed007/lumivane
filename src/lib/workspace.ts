@@ -1182,6 +1182,36 @@ async function cloudSyncOut(p: Project, dir: string): Promise<void> {
 }
 
 /**
+ * The environment of a command in the cloud container.
+ *
+ * The container of a serverless platform has no usable home directory (its
+ * path does not exist), so npm and other tools fail with "ENOENT: mkdir
+ * '/home/…'" when they write their cache. Everything is therefore pointed at
+ * the writable folder of the project.
+ */
+function cloudEnv(dir: string): NodeJS.ProcessEnv {
+  const env = shellEnv();
+  const home = path.join(dir, ".home");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(home, ".npm"), { recursive: true });
+  Object.assign(env, {
+    HOME: home,
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    npm_config_cache: path.join(home, ".npm"),
+    npm_config_prefix: path.join(home, ".npm-global"),
+    npm_config_userconfig: path.join(home, ".npmrc"),
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
+    TMPDIR: path.join(dir, ".tmp"),
+  });
+  fs.mkdirSync(env.TMPDIR as string, { recursive: true });
+  return env;
+}
+
+/**
  * Run a command in the cloud: the project is copied into the container, the
  * command runs there and the result goes back into the media store.
  */
@@ -1198,7 +1228,7 @@ async function cloudRunCommand(
     const cwd = o.cwd ? path.join(dir, o.cwd) : dir;
     fs.mkdirSync(cwd, { recursive: true });
     const sh = shellFor();
-    const child = spawn(/*turbopackIgnore: true*/ sh.file, [...sh.args, cmd], { cwd, shell: false, env: shellEnv(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(/*turbopackIgnore: true*/ sh.file, [...sh.args, cmd], { cwd, shell: false, env: cloudEnv(dir), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let out = "";
     const OUT_CAP = 300_000;
     const onChunk = (b: Buffer) => {

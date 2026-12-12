@@ -1,5 +1,5 @@
 /* Lumivane service worker — app-shell caching for installable PWA. API / gateway / live streams are never cached. */
-const CACHE = "lumivane-v2.7.0";
+const CACHE = "lumivane-v2.8.0";
 const SHELL = ["/", "/playground", "/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/apple-touch-icon.png"];
 
 self.addEventListener("install", (e) => {

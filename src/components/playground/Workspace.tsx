@@ -561,6 +561,13 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
                     <div className="flex-1 overflow-auto px-1 pb-2">
                       <Tree dir="" depth={0} />
                       {kids[""] && !kids[""].length && <div className="text-xs text-slate-600 p-3">Empty workspace. Files created by the agent appear here live.</div>}
+                      {stats?.project.kind === "cloud" && !stats.project.machine && (
+                        <div className="m-1.5 p-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[.07] text-[11px] leading-relaxed text-amber-200/90">
+                          This deployment keeps the files in the cloud. Commands run in a short-lived container, so installed
+                          packages and running servers do not survive. For a real build, start the <b>local connector</b> in
+                          Settings → Local connector on your computer.
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

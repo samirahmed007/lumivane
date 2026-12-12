@@ -24,7 +24,9 @@ function Card({ r, reload, onEdit }: { r: Row; reload: () => void; onEdit: (s: M
     try {
       const res = await api<{ ok?: boolean; connection?: McpConnection; tools?: unknown[] }>(`/mcp/${s.id}/${path}`, { method: "POST" });
       if (path === "test") toast(res.ok ? `${s.name}: OK — ${res.connection?.toolCount} tools in ${res.connection?.latencyMs}ms` : `${s.name}: ${res.connection?.error || "failed"}`, res.ok ? "ok" : "err");
-    } catch { /* logged */ }
+    } catch (e) {
+      toast(`${s.name}: ${(e as Error)?.message || e}`, "err");
+    }
     setBusy("");
     reload();
   };

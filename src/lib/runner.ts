@@ -160,12 +160,46 @@ const ROLE_TOOLS: Record<string, string[]> = {
   coder: ALL_TOOLS.filter((t) => !["spawn_subagent", "update_plan", "publish_site"].includes(t)),
 };
 
-function protocol(tools: string[], mcp: string, skills: Skill[]) {
-  return `# TOOL PROTOCOL
-You act through tools using this exact XML format. Emit ONE tool call per message, put it at the END of your message, and STOP right after the closing </tool> tag — the result arrives in the next message as <tool_result>. Never invent tool results.
-Parameter values are raw text (no escaping, no JSON quoting except where a JSON args field is shown).
+/** The tools in one line each — short enough that a weak model keeps the whole list in mind. */
+const TOOL_SUMMARY: Record<string, string> = {
+  list_files: "list_files(path?, recursive?) — list the files of a folder",
+  read_file: "read_file(path, start_line?, end_line?) — read a text file",
+  write_file: "write_file(path, content) — create a file or replace it completely",
+  apply_patch: "apply_patch(path, diff) — change an existing file; diff holds SEARCH/REPLACE blocks:\n    <<<<<<< SEARCH\n    old lines\n    ========\n    new lines\n    >>>>>>> REPLACE",
+  delete_path: "delete_path(path) — delete a file or a folder",
+  move_path: "move_path(from, to) — rename or move",
+  search_files: "search_files(pattern, path?, include?) — search inside the files",
+  run_command: "run_command(command, cwd?, background?, timeout?) — run a shell command; background=true for servers",
+  stop_process: "stop_process(pid) — stop a background process",
+  web_search: "web_search(query) — search the web",
+  fetch_url: "fetch_url(url) — read a web page as text",
+  update_plan: "update_plan(items) — the plan, one line per item: [ ] todo, [~] doing, [x] done",
+  load_skill: "load_skill(name) — load the instructions of a skill",
+  spawn_subagent: "spawn_subagent(role, task) — delegate a sub-task (role: explore, research, coder, reviewer)",
+  mcp_call: "mcp_call(server, tool, args) — call a tool of an MCP server",
+  create_archive: "create_archive(paths, name) — zip files for the user",
+  extract_archive: "extract_archive(path, dest) — unpack an archive",
+  publish_site: "publish_site(dir) — publish a static folder to a live URL",
+};
 
-${tools.map((t) => TOOL_DOCS[t]).join("\n\n")}
+function protocol(tools: string[], mcp: string, skills: Skill[]) {
+  return `# TOOL PROTOCOL (mandatory)
+You act through tools — a tool call is the ONLY way to read, write or run something. Never claim that a tool ran when it did not.
+
+Write ONE tool call at the very END of your message (nothing may follow it) and then stop:
+
+<tool name="write_file">
+<path>notes.md</path>
+<content>hello world</content>
+</tool>
+
+Rules:
+- One tool per message. The result comes in the next message as <tool_result> — never write a result yourself.
+- The parameter names and the block above are exact; the values are raw text.
+- Do not describe a tool call in words — always write the block.
+
+# AVAILABLE TOOLS
+${tools.map((t) => `- ${TOOL_SUMMARY[t] || t}`).join("\n")}
 ${mcp ? `\n# MCP CATALOG (call with mcp_call: server :: tool(args))\n${mcp}\n` : ""}
 ${skills.length ? `\n# SKILL CATALOG (load_skill name)\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}\n` : ""}`;
 }
@@ -206,7 +240,7 @@ function baseSystem(ctx: Ctx, mode: "chat" | "agent", tools: string[]) {
   if (ctx.settings.systemPrompt) parts.push(`# USER INSTRUCTIONS\n${ctx.settings.systemPrompt}`);
   if (mode === "agent") {
     parts.push(AGENT_RULES);
-    if (ctx.project) parts.push(`# WORKSPACE\nProject folder: ${ctx.project.name} (${ctx.project.kind === "local" ? "LOCAL folder on the user's machine — be careful, changes are real" : "managed workspace"}). All paths are relative to it. OS: ${process.platform}. Node ${process.version}.`);
+    if (ctx.project) parts.push(`# WORKSPACE\nProject folder: ${ctx.project.name} (${ctx.project.kind === "local" ? "LOCAL folder on the user's machine — be careful, changes are real" : ctx.project.kind === "cloud" ? "workspace in the cloud" : "managed workspace"}). All paths are relative to it. OS: ${process.platform}. Node ${process.version}.`);
   } else {
     parts.push(`# STYLE\nAnswer helpfully in well-structured Markdown. Give COMPLETE answers; never truncate code or write "rest unchanged". When you output a complete file use a fenced block whose info string carries the path, e.g. \`\`\`tsx title="src/App.tsx" — those blocks can be saved to the user's workspace. If you run out of space you will be asked to continue; continue seamlessly inside the same code block.`);
   }
@@ -219,6 +253,16 @@ function baseSystem(ctx: Ctx, mode: "chat" | "agent", tools: string[]) {
     parts.push(ctx.nativeTools ? toolList(tools) : protocol(tools, ctx.mcpText, mode === "agent" ? ctx.allSkills.filter((s) => s.enabled) : []));
     if (ctx.nativeTools && ctx.mcpText) parts.push(`# MCP CATALOG (call with mcp_call: server :: tool(args))\n${ctx.mcpText}`);
     if (ctx.nativeTools && mode === "agent" && ctx.allSkills.some((s) => s.enabled)) parts.push(`# SKILL CATALOG (load_skill name)\n${ctx.allSkills.filter((s) => s.enabled).map((s) => `- ${s.name}: ${s.description}`).join("\n")}`);
+    if (!ctx.nativeTools) {
+      // The last thing the model reads is the reminder — weak models forget the
+      // protocol when the prompt is long.
+      parts.push(`# YOUR NEXT MESSAGE
+Do not describe the work in words. Write the tool call itself and nothing after it:
+<tool name="write_file">
+<path>example.txt</path>
+<content>hello</content>
+</tool>`);
+    }
   }
   return parts.join("\n\n");
 }
@@ -1084,13 +1128,16 @@ async function agentMain(ctx: Ctx) {
   if (ctx.project) sink.emit({ t: "fs" });
   if (agent) {
     sink.emit({ t: "status", text: "Connecting MCP servers…" });
-    ctx.mcpText = await Promise.race([mcpCatalogText(), sleep(45000).then(() => "")]).catch(() => "");
+    ctx.mcpText = await Promise.race([mcpCatalogText(!ctx.nativeTools), sleep(45000).then(() => "")]).catch(() => "");
   }
   const tools = agent ? ALL_TOOLS.filter((t) => ctx.project || !WORKSPACE_TOOLS.has(t)) : [];
   const noWorkspace = agent && !ctx.project ? "\n\n# NO WORKSPACE\nThis deployment has no local file system, so you cannot read or write files and cannot run commands. Say so plainly when a task needs them, and complete everything else with the tools you have." : "";
+  const cloudWorkspace = agent && ctx.project?.kind === "cloud" && !ctx.project.bridge
+    ? "\n\n# CLOUD WORKSPACE\nThe files of this workspace live in the cloud (the media store), and every command runs in a short-lived container: the folder is filled before the command and written back after it. Installed packages (node_modules) do NOT survive — do not install dependencies or start long-running servers here; they will fail. Write the code and the setup files, and tell the user that the local connector (Settings → Local connector) is needed to install packages and to run the project on their own computer."
+    : "";
   // The prompt is built again on every iteration: when a provider refuses the
   // native tool calls, the run switches to the XML protocol of Lumivane.
-  const makeSystem = () => baseSystem(ctx, agent ? "agent" : "chat", tools) + noWorkspace;
+  const makeSystem = () => baseSystem(ctx, agent ? "agent" : "chat", tools) + noWorkspace + cloudWorkspace;
   let msgs = await buildHistory(ctx, lastIdx, agent);
   if (!msgs.length || msgs[msgs.length - 1].role !== "user") msgs.push({ role: "user", content: "Continue." });
   if (flags.web && !agent && ctx.settings.searchEnabled) {
@@ -1106,6 +1153,9 @@ async function agentMain(ctx: Ctx) {
   for (let iter = 0; iter < maxIter; iter++) {
     if (ctx.signal.aborted) throw new Error("aborted");
     const system = makeSystem();
+    // For debugging: LUMIVANE_DEBUG_PROMPT=1 writes the system prompt of every
+    // turn into the log panel.
+    if (process.env.LUMIVANE_DEBUG_PROMPT) log("info", "runner", `System prompt (${system.length} chars)`, system);
     msgs = await maybeCompact(ctx, system, msgs);
     const turn = await llmTurn(ctx, system, msgs, {
       tools: agent,

@@ -247,15 +247,16 @@ export async function callMcp(serverRef: string, tool: string, args: Record<stri
   return text;
 }
 
-export async function mcpCatalogText(): Promise<string> {
+export async function mcpCatalogText(compact = false): Promise<string> {
   const cat = await collectTools();
   if (!cat.length) return "";
   const lines: string[] = [];
   for (const { server, tools } of cat) {
-    for (const t of tools.slice(0, 25)) {
+    for (const t of tools.slice(0, compact ? 12 : 25)) {
       const props = Object.keys(((t.inputSchema as { properties?: Record<string, unknown> })?.properties as Record<string, unknown>) || {});
-      lines.push(`- ${server.id} :: ${t.name}(${props.join(", ")}) — ${(t.description || "").replace(/\s+/g, " ").slice(0, 140)}`);
+      const desc = (t.description || "").replace(/\s+/g, " ").slice(0, compact ? 60 : 140);
+      lines.push(`- ${server.id} :: ${t.name}(${props.join(", ")}) — ${desc}`);
     }
   }
-  return lines.slice(0, 80).join("\n");
+  return lines.slice(0, compact ? 40 : 80).join("\n");
 }
