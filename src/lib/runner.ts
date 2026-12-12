@@ -1155,13 +1155,20 @@ async function agentMain(ctx: Ctx) {
   // for ever. The last calls are watched: when the same call appears again and
   // again, the model is told to go on instead of burning the whole budget.
   const recent: string[] = [];
+  const recentNames: string[] = [];
   const repeatKey = (name: string, args: Record<string, string>) => `${name}:${JSON.stringify(args).slice(0, 400)}`;
-  const tooOften = (key: string) => {
+  const tooOften = (name: string, args: Record<string, string>) => {
+    const key = repeatKey(name, args);
     recent.push(key);
     if (recent.length > 12) recent.shift();
+    recentNames.push(name);
+    if (recentNames.length > 20) recentNames.shift();
     if (recent.length < 6) return false;
-    const same = recent.filter((k) => k === key).length;
-    return same >= 3;
+    // the very same call three times in a row of calls
+    if (recent.filter((k) => k === key).length >= 3) return true;
+    // one tool takes over the whole run
+    if (recentNames.length >= 20 && recentNames.filter((n) => n === name).length >= 14) return true;
+    return false;
   };
   for (let iter = 0; iter < maxIter; iter++) {
     if (ctx.signal.aborted) throw new Error("aborted");
@@ -1187,9 +1194,13 @@ async function agentMain(ctx: Ctx) {
       const calls = turn.native;
       // The same call again and again means the model is stuck — it is told to
       // go on instead of burning the whole budget.
-      if (calls.some((c) => tooOften(repeatKey(c.name, c.args as Record<string, string>)))) {
+      let stuck = false;
+      for (const c of calls) {
+        if (tooOften(c.name, c.args as Record<string, string>)) stuck = true;
+      }
+      if (stuck) {
         sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
-        msgs.push({ role: "user", content: `You called ${calls[0].name} with exactly the same arguments several times in a row and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
+        msgs.push({ role: "user", content: `You called ${calls[0].name} again and again with the same result and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
         continue;
       }
       const results: { id: string; name: string; output: string }[] = [];
@@ -1236,7 +1247,7 @@ async function agentMain(ctx: Ctx) {
       break;
     }
     const tc = turn.tool;
-    if (tooOften(repeatKey(tc.name, tc.args))) {
+    if (tooOften(tc.name, tc.args)) {
       sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
       msgs.push({ role: "assistant", content: turn.full || "…" }, { role: "user", content: `You called ${tc.name} with exactly the same arguments several times in a row and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
       continue;

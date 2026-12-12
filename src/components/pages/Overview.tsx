@@ -34,6 +34,7 @@ interface About {
 export default function Overview() {
   const { data: o, error: oErr, reload: oReload } = useApi<Ov>("/overview");
   const { data: about } = useApi<About>("/about");
+  const { data: health } = useApi<{ mediaError?: string }>("/health");
   const [origin, setOrigin] = useState("");
   useEffect(() => setOrigin(location.origin), []);
   if (oErr) return <PageShell><LoadError error={oErr} onRetry={() => oReload()} what="The overview" /></PageShell>;
@@ -82,6 +83,12 @@ export default function Overview() {
 
   return (
     <PageShell wide>
+      {/* A store that is not reachable makes the media and the cloud workspace unusable. */}
+      {health?.mediaError && (
+        <div className="mb-5 rounded-xl border border-amber-500/30 bg-amber-500/[.08] px-4 py-3 text-[12.5px] leading-relaxed text-amber-100/90">
+          <b>The media store of this deployment is not available.</b> {health.mediaError} Everything else keeps working.
+        </div>
+      )}
       {/* Hero */}
       <div className="card aurora p-6 sm:p-8 mb-6 relative overflow-hidden">
         <div className="flex flex-col sm:flex-row gap-5 sm:items-center">

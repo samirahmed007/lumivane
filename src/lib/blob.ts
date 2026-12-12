@@ -70,6 +70,20 @@ export function blobAccessMode(): "public" | "private" | null {
 }
 const privateStore = (e: unknown) => /private (access|store)/i.test(errMsg(e));
 
+/**
+ * The store can be suspended (a billing problem of the deployment). The reason
+ * is kept so that every place that needs the store can explain it.
+ */
+let blobProblem = "";
+export function blobProblemMessage(): string {
+  return blobProblem;
+}
+function noteBlobProblem(e: unknown): void {
+  const m = errMsg(e);
+  if (/suspend/i.test(m)) blobProblem = "The media store of this deployment is suspended (Vercel Blob). The media and the files of the cloud workspace cannot be stored until the store is active again.";
+  else if (/not found|does not exist|invalid/i.test(m) && /store/i.test(m)) blobProblem = `The media store of this deployment cannot be reached: ${m.slice(0, 120)}`;
+}
+
 /** The access modes to try (the detected one first). */
 function accessModes(): ("public" | "private")[] {
   return blobAccess ? [blobAccess] : ["public", "private"];
@@ -94,6 +108,7 @@ export async function blobUpload(pathname: string, data: Buffer, opts: { content
       return { url: res.url };
     } catch (e) {
       last = e;
+      noteBlobProblem(e);
       if (access === "public" && privateStore(e)) continue; // the store is private — try again
       throw e;
     }
@@ -116,6 +131,7 @@ export async function blobDownload(pathname: string): Promise<{ data: Buffer; co
       return { data, contentType: res.blob.contentType, uploadedAt: res.blob.uploadedAt };
     } catch (e) {
       last = e;
+      noteBlobProblem(e);
       if (access === "public" && privateStore(e)) continue;
       throw e;
     }
