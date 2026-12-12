@@ -78,10 +78,30 @@ let blobProblem = "";
 export function blobProblemMessage(): string {
   return blobProblem;
 }
+/**
+ * Is the problem one that the fallback store (the database) can solve? In the
+ * cloud the blob store is the first choice and the database is the fallback,
+ * so every problem of the store is answered by the database.
+ */
+export function storeIsDown(e: unknown): boolean {
+  const m = errMsg(e);
+  if (!m) return false;
+  if (/vercel blob|blob store|storage/i.test(m)) return true;
+  return /suspend|not found|does not exist|forbidden|unauthoriz|invalid|bad request|(400|401|402|403|404|408|429|500|502|503)|ENOENT|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|fetch failed/i.test(m);
+}
+
 function noteBlobProblem(e: unknown): void {
   const m = errMsg(e);
-  if (/suspend/i.test(m)) blobProblem = "The media store of this deployment is suspended (Vercel Blob). The media and the files of the cloud workspace cannot be stored until the store is active again.";
-  else if (/not found|does not exist|invalid/i.test(m) && /store/i.test(m)) blobProblem = `The media store of this deployment cannot be reached: ${m.slice(0, 120)}`;
+  let msg = "";
+  if (/suspend/i.test(m)) msg = "The media store of this deployment is suspended (Vercel Blob). The media and the files of the cloud workspace cannot be stored until the store is active again.";
+  else if (/not found|does not exist|invalid/i.test(m) && /store/i.test(m)) msg = `The media store of this deployment cannot be reached: ${m.slice(0, 120)}`;
+  if (!msg) return;
+  blobProblem = msg;
+  // The state is kept in the database: every request of a serverless
+  // deployment may run in another instance.
+  void import("./store")
+    .then((s) => s.put("instance", "media-problem", { message: msg, at: Date.now() }))
+    .catch(() => undefined);
 }
 
 /** The access modes to try (the detected one first). */
@@ -183,12 +203,45 @@ async function blobDel(file: string): Promise<void> {
 /* ───────────── Public API ───────────── */
 
 /** Store an asset and return where it lives. */
+/**
+ * The fallback store for the media.
+ *
+ * When the blob store of the deployment is not available (a suspended store),
+ * the asset goes into the database of the instance. The media studio keeps
+ * working instead of failing.
+ */
+interface DbMedia {
+  name: string;
+  mime: string;
+  data: string; // base64
+  size: number;
+}
+async function dbMediaPut(name: string, buf: Buffer, mime: string): Promise<void> {
+  const { put } = await import("./store");
+  await put<DbMedia>("media_files", name, { name, mime, data: buf.toString("base64"), size: buf.length });
+}
+async function dbMediaGet(name: string): Promise<{ buf: Buffer; mime: string } | null> {
+  const { get } = await import("./store");
+  const rec = await get<DbMedia>("media_files", name);
+  if (!rec?.data) return null;
+  return { buf: Buffer.from(rec.data, "base64"), mime: rec.mime || mimeOf(name) };
+}
+async function dbMediaDel(name: string): Promise<void> {
+  const { del } = await import("./store");
+  await del("media_files", name).catch(() => undefined);
+}
+
 export async function storeMedia(name: string, buf: Buffer, mime: string): Promise<StoredMedia> {
   if (mediaDriver() === "blob") {
     try {
       return await blobPut(name, buf, mime);
     } catch (e) {
       log("error", "media", `Blob upload failed for ${name}`, errMsg(e));
+      if (storeIsDown(e)) {
+        // The blob store is not available — the asset goes into the database.
+        await dbMediaPut(name, buf, mime);
+        return { file: name, size: buf.length };
+      }
       throw new Error(`Could not store the file: ${errMsg(e).slice(0, 200)}`);
     }
   }
@@ -201,9 +254,15 @@ export async function storeMedia(name: string, buf: Buffer, mime: string): Promi
 export async function readMedia(file: string): Promise<{ buf: Buffer; mime: string } | null> {
   if (mediaDriver() === "blob") {
     try {
-      return await blobGet(file);
+      const r = await blobGet(file);
+      if (r) return r;
     } catch (e) {
       log("warn", "media", `Could not read blob ${file}`, errMsg(e));
+    }
+    // The asset may live in the fallback store.
+    try {
+      return await dbMediaGet(file);
+    } catch {
       return null;
     }
   }
@@ -218,7 +277,11 @@ export async function readMedia(file: string): Promise<{ buf: Buffer; mime: stri
 
 /** Remove an asset. Missing files are not an error. */
 export async function removeMedia(file: string): Promise<void> {
-  if (mediaDriver() === "blob") return blobDel(file);
+  if (mediaDriver() === "blob") {
+    await blobDel(file);
+    await dbMediaDel(file);
+    return;
+  }
   try {
     fs.rmSync(mediaFilePath(file), { force: true });
   } catch {
@@ -265,24 +328,36 @@ export async function serveMedia(src: MediaSource, req: Request, download = fals
       const h = new Headers({ "content-type": mime, "cache-control": "public, max-age=300" });
       return new Response(null, { status: 302, headers: { location, ...Object.fromEntries(h.entries()) } });
     }
-    const { get } = await blobs();
-    const res = await get(blobPath(src.file || ""), { access: "public", token: mediaToken() });
-    if (!res || res.statusCode !== 200 || !res.stream) return new Response("Not found", { status: 404 });
-    const headers: Record<string, string> = { "content-type": res.blob.contentType || mime, "accept-ranges": "bytes", "cache-control": "public, max-age=300" };
+    // The asset may live in the blob store or in the fallback store.
+    let res: Awaited<ReturnType<typeof blobDownload>> = null;
+    try {
+      res = await blobDownload(blobPath(src.file || ""));
+    } catch (e) {
+      if (!storeIsDown(e)) throw e;
+    }
+    if (!res) {
+      const fb = await dbMediaGet(src.file || "").catch(() => null);
+      if (!fb) return new Response("Not found", { status: 404 });
+      const headers: Record<string, string> = { "content-type": fb.mime || mime, "accept-ranges": "bytes", "cache-control": "public, max-age=300" };
+      if (download) headers["content-disposition"] = `attachment; filename="${name}"`;
+      return new Response(new Uint8Array(fb.buf), { headers });
+    }
+    const fileSize = res.data.length;
+    const headers: Record<string, string> = { "content-type": res.contentType || mime, "accept-ranges": "bytes", "cache-control": "public, max-age=300" };
     if (download) headers["content-disposition"] = `attachment; filename="${name}"`;
     const range = req.headers.get("range");
     if (range) {
       const m = /bytes=(\d*)-(\d*)/.exec(range);
       const start = m?.[1] ? parseInt(m[1]) : 0;
-      const end = m?.[2] ? Math.min(parseInt(m[2]), res.blob.size - 1) : res.blob.size - 1;
-      if (start <= end && start < res.blob.size) {
-        const ranged = await fetch(res.blob.downloadUrl || src.url!, { headers: { range: `bytes=${start}-${end}` } });
-        const h = new Headers({ "content-type": mime, "content-length": String(end - start + 1), "content-range": `bytes ${start}-${end}/${res.blob.size}`, "accept-ranges": "bytes" });
+      const end = m?.[2] ? Math.min(parseInt(m[2]), fileSize - 1) : fileSize - 1;
+      if (start <= end && start < fileSize) {
+        const slice = res.data.subarray(start, end + 1);
+        const h = new Headers({ "content-type": mime, "content-length": String(slice.length), "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes" });
         if (download) h.set("content-disposition", `attachment; filename="${name}"`);
-        return new Response(ranged.body, { status: 206, headers: h });
+        return new Response(new Uint8Array(slice), { status: 206, headers: h });
       }
     }
-    return new Response(res.stream, { headers });
+    return new Response(new Uint8Array(res.data), { headers });
   }
   const abs = mediaFilePath(src.file || "");
   const extra: Record<string, string> = {};

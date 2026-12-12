@@ -75,16 +75,30 @@ async function events(runId, timeoutMs = 240_000) {
   return out;
 }
 
-const freeModel = async () => {
+/** Every chat model that can be used for a test. */
+const modelCandidates = async () => {
   const p = await req("/providers");
   const providers = Array.isArray(p.data) ? p.data : [];
+  const out = [];
   for (const prov of providers) {
     if (prov.enabled === false) continue;
     const list = Array.isArray(prov.models) ? prov.models : [];
-    const m = list.find((x) => x.enabled !== false && x.id);
-    if (m) return { ref: `${prov.id}::${m.id}`, provider: prov, models: list };
+    for (const m of list) {
+      if (m.enabled === false || !m.id) continue;
+      const kinds = Array.isArray(m.kinds) ? m.kinds : [];
+      if (kinds.length && !kinds.includes("chat")) continue;
+      out.push({ ref: `${prov.id}::${m.id}`, provider: prov, model: m });
+    }
   }
-  return null;
+  return out;
+};
+
+/** The error of a run that tells that the model is not usable right now. */
+const modelUnavailable = (end) => {
+  const msg = String(end?.error || "");
+  if (!msg) return "";
+  if (/429|rate limit|allowance used up|no credits|quota|too many requests/i.test(msg)) return msg;
+  return "";
 };
 
 console.log(`\nLumivane smoke test — ${BASE}\n`);
@@ -153,8 +167,12 @@ ok("fetch models", fetched.status === 200 || fetched.status === 502, `${fetched.
 /* the provider works as a route (the answer may fail — the key is fake) */
 await req(`/providers/${pid}`, { method: "DELETE" });
 
-const em = await freeModel();
-ok("a free model is available", !!em, "no model found");
+const candidates = await modelCandidates();
+ok("a free model is available", candidates.length > 0, "no model found");
+/* The models are tried one after the other — a provider can be at its rate
+   limit while another one still answers. */
+let em = candidates[0] || null;
+const emNotes = [];
 
 /* ── chat ── */
 let chatId = null;
@@ -163,13 +181,21 @@ if (em) {
   chatId = chat.data?.id;
   ok("chat created", !!chatId, JSON.stringify(chat.data));
 
-  const run = await req("/runs", { method: "POST", body: { chatId, text: "Answer with the word: ready. Nothing else.", ref: em.ref, flags: {} } });
-  ok("run started", !!run.data?.runId, JSON.stringify(run.data));
-  if (run.data?.runId) {
+  for (const cand of candidates) {
+    const run = await req("/runs", { method: "POST", body: { chatId, text: "Answer with the word: ready. Nothing else.", ref: cand.ref, flags: {} } });
+    ok("run started", !!run.data?.runId, JSON.stringify(run.data));
+    if (!run.data?.runId) continue;
     const evs = await events(run.data.runId, 120_000);
     const end = evs.find((e) => e.t === "end");
     const text = evs.filter((e) => e.t === "text").map((e) => e.d).join("");
-    ok("chat answered", !!end && text.length > 0, `end=${JSON.stringify(end)} len=${text.length}`);
+    if (end?.status === "done" && text.length > 0) {
+      ok("chat answered", true, "");
+      em = cand;
+      break;
+    }
+    const why = modelUnavailable(end);
+    emNotes.push(`${cand.ref}: ${why || end?.status || "no answer"}`);
+    ok("chat answered", false, `${cand.ref} ${why || JSON.stringify(end).slice(0, 160)}`);
   }
 }
 
@@ -182,7 +208,7 @@ if (em) {
   const done = evs.filter((e) => e.t === "tool_up" && e.patch?.status === "done");
   ok("agent called a tool", tools.length > 0, JSON.stringify(tools));
   ok("the tool names are known", tools.every((t) => !!t && !t.includes("<")), JSON.stringify(tools));
-  ok("the tool finished", done.length === tools.length, `${done.length}/${tools.length}`);
+  ok("the tool finished", done.length === tools.length && tools.length > 0, `${done.length}/${tools.length}`);
 }
 
 /* ── stop ── */
@@ -233,6 +259,7 @@ ok("skills", skills.status === 200 && Array.isArray(skills.data) && skills.data.
 const gw = await fetch(`${BASE}/v1/models`).catch(() => null);
 ok("gateway models", !!gw, "no answer");
 
+if (emNotes.length) console.log(`\n  models that were at their limit:\n    ${emNotes.join("\n    ")}`);
 console.log(results.join("\n"));
 console.log(`\n  ${pass} passed, ${fail} failed\n`);
 process.exit(fail ? 1 : 0);

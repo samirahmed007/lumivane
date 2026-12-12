@@ -1156,6 +1156,9 @@ async function agentMain(ctx: Ctx) {
   // again, the model is told to go on instead of burning the whole budget.
   const recent: string[] = [];
   const recentNames: string[] = [];
+  let toolCalls = 0;
+  let capped = false;
+  const MAX_TOOL_CALLS = 60;
   const repeatKey = (name: string, args: Record<string, string>) => `${name}:${JSON.stringify(args).slice(0, 400)}`;
   const tooOften = (name: string, args: Record<string, string>) => {
     const key = repeatKey(name, args);
@@ -1197,6 +1200,13 @@ async function agentMain(ctx: Ctx) {
       let stuck = false;
       for (const c of calls) {
         if (tooOften(c.name, c.args as Record<string, string>)) stuck = true;
+      }
+      toolCalls += calls.length;
+      if (toolCalls > MAX_TOOL_CALLS) {
+        capped = true;
+        sink.emit({ t: "status", text: `The agent used ${MAX_TOOL_CALLS} tool calls — the summary follows.` });
+        msgs.push({ role: "user", content: `You have used ${MAX_TOOL_CALLS} tool calls in this run, which is the limit. Give the final summary of what is done and what is left. Do not call any further tool.` });
+        break;
       }
       if (stuck) {
         sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
@@ -1247,6 +1257,13 @@ async function agentMain(ctx: Ctx) {
       break;
     }
     const tc = turn.tool;
+    toolCalls++;
+    if (toolCalls > MAX_TOOL_CALLS) {
+      capped = true;
+      sink.emit({ t: "status", text: `The agent used ${MAX_TOOL_CALLS} tool calls — the summary follows.` });
+      msgs.push({ role: "user", content: `You have used ${MAX_TOOL_CALLS} tool calls in this run, which is the limit. Give the final summary of what is done and what is left. Do not call any further tool.` });
+      break;
+    }
     if (tooOften(tc.name, tc.args)) {
       sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
       msgs.push({ role: "assistant", content: turn.full || "…" }, { role: "user", content: `You called ${tc.name} with exactly the same arguments several times in a row and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
@@ -1271,7 +1288,18 @@ async function agentMain(ctx: Ctx) {
     if (tc.name === "run_command" && res.output) sink.emit({ t: "tool_up", id, patch: { output: trunc(res.output.replace(/\x1b\[[0-9;]*m/g, ""), 30000) } });
     msgs.push({ role: "assistant", content: turn.full }, { role: "user", content: `<tool_result name="${tc.name}">\n${trunc(res.output, 12000)}\n</tool_result>` });
   }
+  /* The tool limit was reached — the model gets one last turn for the
+     summary, without any tool. */
+  if (capped) {
+    try {
+      const turn = await llmTurn(ctx, makeSystem(), msgs, { tools: false, sink });
+      if (turn.text) sink.emit({ t: "text", d: turn.text });
+    } catch (e) {
+      log("warn", "agent", "The final summary failed", errMsg(e));
+      sink.emit({ t: "text", d: "The tool limit of this run was reached. Everything that was done before is saved." });
+    }
 }
+  }
 
 async function autosaveBlocks(ctx: Ctx, text: string) {
   const blocks = extractBlocks(text).filter((b) => b.filename);

@@ -61,12 +61,16 @@ No account, no cloud dependency and **no key required to try it**: the catalogue
 - `auto` mode: the chain decides, the first answer wins, the rest stay as a fallback.
 - Per‑model toggles, "single attempt" switches, capability tests (chat / stream / tools / vision / reasoning) and automatic endpoint detection for custom providers.
 - Any OpenAI‑compatible endpoint can be added in seconds: base URL, key, auth header, extra body fields.
+- **“Create & auto‑configure”** detects the endpoints of a new provider, fetches its models and reports the result — with the reason when it fails.
+- A **fetch never throws the catalogue away**: the models that are already there keep their state (enabled, tested, custom) and the capabilities of the answer (tools, vision, reasoning, the token limits) are read from every kind of provider.
+- The **stored API key** is shown masked and can be revealed, hidden again or removed (with an undo). A configuration is kept until it is really changed.
 
 ### 💬 Playground
 - Streaming answers with live reasoning, tool calls and a live todo plan.
 - Voice input with automatic language detection, file attachments, pasted screenshots.
 - Conversation search (Ctrl+F), branching, renaming, pinning, export to Markdown/JSON, auto titles.
 - Agent mode: its own sandbox per chat — files, patching, search, shell, archives, publishing, web research and sub‑agents, with explicit permission prompts for installs and edits.
+- The agent works with **many models**: a model that can call tools natively is driven that way, every other model uses the text protocol of Lumivane (every usual argument format is understood). A model that runs in circles is stopped and the run ends with a summary.
 
 ### 🎬 Media Studio
 - Image generation with aspect ratios, styles, quality, seeds, negative prompts and reference images.
@@ -170,6 +174,8 @@ Without them Lumivane still runs, but the serverless file system is ephemeral: c
 What works in the cloud: every page, the Playground (streaming, tools, web, skills, MCP), the full Media Studio, the `/v1` gateway, providers, routing, keys, settings and logs.
 
 The **workspace** of a cloud instance lives in the media store — the files are encrypted, the commands run in the container — so the agent, the file tree, the terminal, the preview and publishing all work without a local disk. To let the agent work on **your own** computer (your folders, your tools, your projects), run the **local connector** on that computer.
+
+> **If the media store is not available** (a suspended store, a missing token), Lumivane does not break: the files of the workspace and the assets of the Media Studio then go into the database of the instance — encrypted, with the same key. The agent, the skills, the workspace and the media keep working, and the Overview page explains what happened.
 
 ### 🔌 Local connector (cloud → your computer)
 
@@ -289,9 +295,14 @@ Storage is abstracted behind two tiny interfaces, which is what makes the same c
 The repository ships the scripts used to check the app before a release:
 
 ```bash
+node scripts/smoke.mjs http://localhost:3001   # 32 checks: providers, chat, agent, stop/resume, workspace, skills, gateway
+node scripts/agent-tools.mjs http://localhost:3001   # the tool protocol with every usable provider
+node scripts/test-toolparse.mjs   # every argument format of the tool protocol
 bash scripts/verify_studio.sh     # Media Studio end to end (image, video, extend, sequence)
 bash scripts/publish/verify-public.sh   # the packaged site, end to end
 ```
+
+The smoke test walks through a **running** instance (laptop, desktop app, self‑hosted server or the published deployment) and uses the real providers — no mocks. The models are tried one after the other, so a provider that is at its rate limit does not fail the whole run.
 
 ---
 
