@@ -1150,21 +1150,18 @@ async function agentMain(ctx: Ctx) {
   }
   const maxIter = ctx.settings.maxIterations;
   let nudges = 0;
-  // A model can fall into a loop and call the same tool again and again (for
-  // example update_plan with the same list). Such a repetition is stopped and
-  // the model is told to go on. Only calls that follow each other count — the
-  // same tool may of course be used again later.
-  const repeats = new Map<string, number>();
-  let lastKey = "";
+  // A model can fall into a loop: it calls the same tool again and again (for
+  // example update_plan with the same list) or it cycles through three tools
+  // for ever. The last calls are watched: when the same call appears again and
+  // again, the model is told to go on instead of burning the whole budget.
+  const recent: string[] = [];
   const repeatKey = (name: string, args: Record<string, string>) => `${name}:${JSON.stringify(args).slice(0, 400)}`;
   const tooOften = (key: string) => {
-    if (key !== lastKey) {
-      repeats.clear();
-      lastKey = key;
-    }
-    const n = (repeats.get(key) || 0) + 1;
-    repeats.set(key, n);
-    return n >= 4;
+    recent.push(key);
+    if (recent.length > 12) recent.shift();
+    if (recent.length < 6) return false;
+    const same = recent.filter((k) => k === key).length;
+    return same >= 3;
   };
   for (let iter = 0; iter < maxIter; iter++) {
     if (ctx.signal.aborted) throw new Error("aborted");
