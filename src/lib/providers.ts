@@ -165,7 +165,7 @@ export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string
     if (!id || out.some((m) => m.id === id)) return;
     const prev = existing.get(id);
     const base = mkModel(id, raw);
-    out.push({ ...base, ...(force || {}), ...(prev ? { enabled: prev.enabled, singleAttempt: prev.singleAttempt, tested: prev.tested, custom: prev.custom, contextWindow: prev.contextWindow ?? base.contextWindow, maxOutput: prev.maxOutput } : {}) });
+    out.push({ ...base, ...(force || {}), ...(prev ? { enabled: prev.enabled, singleAttempt: prev.singleAttempt, tested: prev.tested, custom: prev.custom, contextWindow: prev.contextWindow ?? base.contextWindow, maxOutput: prev.maxOutput ?? base.maxOutput } : {}) });
   };
   // A provider without a models endpoint is probed on the two usual paths, so
   // "Fetch models" works for every provider and not only for the ones whose
@@ -187,14 +187,7 @@ export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string
         else if (it && typeof it === "object") {
           const o = it as Record<string, unknown>;
           const id = String(o.id || o.name || o.model || "");
-          const force: Partial<ModelInfo> = {};
-          if (p.modelsKind === "pollinations") {
-            if (Array.isArray(o.output_modalities) && (o.output_modalities as string[]).includes("image")) force.kinds = ["image"];
-            force.tools = !!o.tools;
-            force.vision = !!o.vision;
-            force.reasoning = !!o.reasoning;
-          }
-          push(id, o, force);
+          push(id, o);
         }
       }
       fetched = true;
@@ -209,7 +202,8 @@ export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string
     if (e instanceof UpstreamError && (e.status === 401 || e.status === 403)) throw new UpstreamError(e.status, e.body, `The API key was rejected (HTTP ${e.status}). Check the key of ${p.name}.`);
     throw e;
   }
-  if (p.id === "pollinations") {
+  if (p.id === "pollinations" || /(^|\.)pollinations\.ai/i.test(p.baseUrl)) {
+    // The image models live in their own catalogue.
     try {
       const { json } = await jsonFetch("https://image.pollinations.ai/models", { timeoutMs: 15000 });
       if (Array.isArray(json)) for (const n of json) push(String(n), undefined, { kinds: ["image"], vision: false, reasoning: false, tools: false });
@@ -217,8 +211,13 @@ export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string
       /* optional */
     }
   }
-  // keep custom + seeded ones that the endpoint didn't return
-  for (const m of p.models) if (!out.some((x) => x.id === m.id) && (m.custom || !p.endpoints.models)) out.push(m);
+  // The models that the provider did not answer with are KEPT — a fetch adds
+  // models, it never removes them. Their settings (on/off, the result of the
+  // capability test, a manual name) stay as they are.
+  for (const m of p.models) {
+    if (out.some((x) => x.id === m.id)) continue;
+    out.push({ ...m });
+  }
   if (!out.length) for (const m of p.models) out.push(m);
   const big = out.length > 60;
   for (const m of out) {

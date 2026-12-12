@@ -130,6 +130,26 @@ ok("key removed", !p2?.apiKey, JSON.stringify(p2?.apiKey));
 const fetched = await req(`/providers/${pid}/fetch-models`, { method: "POST", body: {} });
 ok("fetch models", fetched.status === 200 || fetched.status === 502, `${fetched.status} ${JSON.stringify(fetched.data).slice(0, 120)}`);
 
+/* the model catalogue: a fetch adds models, it never removes them */
+{
+  const list = (await req("/providers")).data || [];
+  const pol = list.find((p) => p.id === "pollinations");
+  if (pol) {
+    const beforeIds = (pol.models || []).map((m) => m.id);
+    const r = await req("/providers/pollinations/fetch-models", { method: "POST", body: {} });
+    const after = r.data?.models || [];
+    const afterIds = after.map((m) => m.id);
+    ok("the fetch keeps every model", beforeIds.every((id) => afterIds.includes(id)), `${beforeIds.join(",")} → ${afterIds.join(",")}`);
+    const fast = after.find((m) => m.id === "openai-fast");
+    ok("the capabilities come from the provider", !!fast && fast.tools === true && fast.reasoning === true, JSON.stringify(fast));
+    const chat = after.filter((m) => (m.kinds || []).includes("chat"));
+    const image = after.filter((m) => (m.kinds || []).includes("image"));
+    ok("the models are sorted into chat and image", chat.length > 0 && image.length > 0, `chat=${chat.length} image=${image.length}`);
+  } else {
+    ok("the pollinations provider exists", false, "not found");
+  }
+}
+
 /* the provider works as a route (the answer may fail — the key is fake) */
 await req(`/providers/${pid}`, { method: "DELETE" });
 

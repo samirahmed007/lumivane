@@ -231,8 +231,11 @@ function ProviderForm({ d, set, isNew, storedKey }: { d: Record<string, string>;
               {mode === "keep" && (
                 <>
                   <span className="badge badge-ok">stored</span>
-                  <span className="font-mono text-slate-400">{show ? storedKey : masked}</span>
+                  <span className="font-mono text-slate-300 break-all select-all">{show ? storedKey : masked}</span>
                   <span className="text-slate-500">kept as it is until you change it</span>
+                  <button type="button" className="btn btn-sm" onClick={() => setShow(!show)}>
+                    {show ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}{show ? "Hide key" : "Reveal key"}
+                  </button>
                   <button type="button" className="btn btn-sm btn-danger" onClick={() => { set("apiKey", ""); setMode("clear"); }}>Remove key</button>
                 </>
               )}
@@ -241,6 +244,7 @@ function ProviderForm({ d, set, isNew, storedKey }: { d: Record<string, string>;
                   <span className="badge badge-warn">new key</span>
                   <span className="text-slate-400">replaces the stored key when you save</span>
                   <button type="button" className="btn btn-sm" onClick={() => { set("apiKey", ""); setMode("keep"); }}>Undo</button>
+                  <button type="button" className="btn btn-sm btn-danger" onClick={() => { set("apiKey", ""); setMode("clear"); }}>Remove key</button>
                 </>
               )}
               {mode === "clear" && (

@@ -17,21 +17,62 @@ export function classify(id: string, raw?: Record<string, unknown>): Pick<ModelI
   const vision = kinds[0] === "chat" && /(vision|-vl|vl-|gpt-4o|gpt-4\.1|gpt-5|gpt-6|gemini|claude|llava|pixtral|llama-?4|llama-3\.2-(11|90)b|qwen.*vl|omni|grok-.*vision|gemma-?3|mistral-(small|medium)|kimi-k2\.5|glm-4\.\dv)/.test(s);
   const reasoning = kinds[0] === "chat" && /(r1|o1|o3|o4|reason|think|qwq|deepseek-v3\.[12]|gpt-oss|gpt-5|gpt-6|claude-(opus|sonnet)-[45]|gemini-2\.5|gemini-3|grok-[34]|glm-4\.[567]|kimi-k2-thinking|magistral|qwen3)/.test(s);
   const tools = kinds[0] === "chat";
-  return { kinds, vision, reasoning, tools };
+
+  /* The provider often knows better than the name: many catalogues answer with
+     the real capabilities of a model. They win over the guess. */
+  const cap = (raw?.capabilities || raw?.capability || {}) as Record<string, unknown>;
+  const flag = (...keys: string[]): boolean | undefined => {
+    for (const k of keys) {
+      const v = raw?.[k] ?? cap[k];
+      if (typeof v === "boolean") return v;
+      if (v === "true") return true;
+      if (v === "false") return false;
+    }
+    return undefined;
+  };
+  const out = String(raw?.output_modalities || "").toLowerCase();
+  const inp = String(raw?.input_modalities || "").toLowerCase();
+  const arch = (raw?.architecture || {}) as Record<string, unknown>;
+  const params = (Array.isArray(raw?.supported_parameters) ? (raw?.supported_parameters as unknown[]).map((x) => String(x).toLowerCase()) : [] as string[]);
+  const hasOut = (k: string) => (Array.isArray(raw?.output_modalities) ? (raw?.output_modalities as string[]).some((x) => String(x).toLowerCase() === k) : out.includes(k));
+  const hasIn = (k: string) =>
+    Array.isArray(raw?.input_modalities)
+      ? (raw?.input_modalities as string[]).some((x) => String(x).toLowerCase() === k)
+      : Array.isArray(arch.input_modalities)
+        ? (arch.input_modalities as string[]).some((x) => String(x).toLowerCase() === k)
+        : inp.includes(k);
+  const supports = (k: string) => params.includes(k) || params.includes(`${k}_input`);
+
+  const kindsOut: Cap[] = [];
+  if (hasOut("image")) kindsOut.push("image");
+  if (hasOut("video")) kindsOut.push("video");
+  if (hasOut("audio") || hasOut("speech")) kindsOut.push("audio");
+  if (hasOut("text") || hasOut("chat")) kindsOut.push("chat");
+  if (hasOut("embedding")) kindsOut.push("embedding");
+
+  return {
+    // the answer of the provider replaces the guess when it says something
+    kinds: kindsOut.length ? kindsOut : kinds,
+    vision: flag("vision", "supports_vision", "image_input") ?? (kindsOut.includes("chat") && hasIn("image")) ?? (kindsOut.includes("chat") && supports("vision")) ?? vision,
+    reasoning: flag("reasoning", "supports_reasoning") ?? (kindsOut.includes("chat") && supports("reasoning")) ?? (kindsOut.includes("chat") ? reasoning : false),
+    tools: flag("tools", "supports_tools", "tool_use", "function_calling") ?? (kindsOut.includes("chat") && supports("tools")) ?? (kindsOut.includes("chat") ? tools : false),
+  };
 }
 
 export function mkModel(id: string, raw?: Record<string, unknown>, enabled = true): ModelInfo {
   const c = classify(id, raw);
-  const ctx = Number(raw?.context_length || raw?.context_window || raw?.max_context_length || (raw?.top_provider as Record<string, unknown> | undefined)?.context_length || 0) || undefined;
+  const ctx = Number(raw?.context_length || raw?.context_window || raw?.max_context_length || raw?.max_input_tokens || (raw?.top_provider as Record<string, unknown> | undefined)?.context_length || 0) || undefined;
+  const maxOut = Number(raw?.max_output_tokens || raw?.max_completion_tokens || raw?.output_token_limit || 0) || undefined;
   return {
     id,
-    name: typeof raw?.name === "string" && raw.name !== id ? (raw.name as string) : undefined,
+    name: typeof raw?.name === "string" && raw.name !== id ? (raw.name as string) : typeof raw?.display_name === "string" ? (raw.display_name as string) : undefined,
     kinds: c.kinds,
     enabled,
     vision: c.vision,
     reasoning: c.reasoning,
     tools: c.tools,
     contextWindow: ctx,
+    maxOutput: maxOut,
   };
 }
 
