@@ -1150,6 +1150,22 @@ async function agentMain(ctx: Ctx) {
   }
   const maxIter = ctx.settings.maxIterations;
   let nudges = 0;
+  // A model can fall into a loop and call the same tool again and again (for
+  // example update_plan with the same list). Such a repetition is stopped and
+  // the model is told to go on. Only calls that follow each other count — the
+  // same tool may of course be used again later.
+  const repeats = new Map<string, number>();
+  let lastKey = "";
+  const repeatKey = (name: string, args: Record<string, string>) => `${name}:${JSON.stringify(args).slice(0, 400)}`;
+  const tooOften = (key: string) => {
+    if (key !== lastKey) {
+      repeats.clear();
+      lastKey = key;
+    }
+    const n = (repeats.get(key) || 0) + 1;
+    repeats.set(key, n);
+    return n >= 4;
+  };
   for (let iter = 0; iter < maxIter; iter++) {
     if (ctx.signal.aborted) throw new Error("aborted");
     const system = makeSystem();
@@ -1172,6 +1188,13 @@ async function agentMain(ctx: Ctx) {
     /* ── native tool calls (the provider sent real tool_calls) ── */
     if (turn.native?.length) {
       const calls = turn.native;
+      // The same call again and again means the model is stuck — it is told to
+      // go on instead of burning the whole budget.
+      if (calls.some((c) => tooOften(repeatKey(c.name, c.args as Record<string, string>)))) {
+        sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
+        msgs.push({ role: "user", content: `You called ${calls[0].name} with exactly the same arguments several times in a row and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
+        continue;
+      }
       const results: { id: string; name: string; output: string }[] = [];
       for (const call of calls) {
         const id = store.uid("t_");
@@ -1216,6 +1239,11 @@ async function agentMain(ctx: Ctx) {
       break;
     }
     const tc = turn.tool;
+    if (tooOften(repeatKey(tc.name, tc.args))) {
+      sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
+      msgs.push({ role: "assistant", content: turn.full || "…" }, { role: "user", content: `You called ${tc.name} with exactly the same arguments several times in a row and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
+      continue;
+    }
     const id = turn.toolId || store.uid("t_");
     if (!turn.toolId) sink.emit({ t: "tool", part: { type: "tool", id, name: tc.name, args: {}, status: "running" } });
     const display: Record<string, string> = {};
