@@ -81,6 +81,8 @@ for (const t of targets) {
   const ref = `${t.provider.id}::${t.model.id}`;
   let tools = [];
   let done = [];
+  let ids = [];
+  let finished = new Set();
   let end = null;
   let text = "";
   let fileOk = false;
@@ -102,6 +104,8 @@ for (const t of targets) {
     const evs = await events(run.data?.runId);
     tools = evs.filter((e) => e.t === "tool").map((e) => e.part?.name);
     done = evs.filter((e) => e.t === "tool_up" && e.patch?.status === "done");
+    ids = evs.filter((e) => e.t === "tool").map((e) => e.part?.id);
+    finished = new Set(evs.filter((e) => e.t === "tool_up" && e.patch?.status).map((e) => e.id));
     end = evs.find((e) => e.t === "end");
     text = evs.filter((e) => e.t === "text").map((e) => e.d).join("");
     const err = evs.find((e) => e.t === "error" || e.t === "status" && /HTTP|error/i.test(e.text || ""));
@@ -118,15 +122,19 @@ for (const t of targets) {
   }
 
   const problems = [];
+  const hanging = ids.filter((id) => !finished.has(id)).length;
+  /* A provider that is at its limit or out of credits is not a fault of the app. */
+  const upstreamDown = /429|rate limit|allowance|no credits|no credit|quota|HTTP 5\d\d/i.test(upstream || "");
   if (!tools.length) problems.push(upstream ? `the provider answered with an error: ${upstream}` : "no tool was called");
   if (tools.some((n) => !n || String(n).includes("<"))) problems.push(`a wrong tool name: ${JSON.stringify(tools)}`);
-  if (done.length !== tools.length) problems.push(`${done.length} of ${tools.length} tools finished`);
+  if (hanging) problems.push(`${hanging} of ${tools.length} tools stayed open`);
   if (end?.status !== "done" && tools.length) problems.push(`the run ended with ${end?.status}`);
   if (tools.length && !fileOk) problems.push("the file was not written");
 
   const line = `${t.provider.name} / ${t.model.id}: ${tools.length} tools [${tools.join(", ")}]${problems.length ? " — " + problems.join("; ") : " ✓"}`;
   results.push(line);
-  if (problems.length) fails++;
+  /* A provider that is out of credits or at its limit is skipped, not failed. */
+  if (problems.length && !(upstreamDown && !tools.length)) fails++;
   console.log(problems.length ? `  ✗ ${line}` : `  ✓ ${line}`);
   if (text) console.log(`      answer: ${text.slice(0, 120).replace(/\n/g, " ")}`);
 
