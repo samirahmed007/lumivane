@@ -566,14 +566,18 @@ export default function Providers() {
       setAdding(false);
       toast("Provider created — detecting the endpoints and fetching the models…", "info");
       await api(`/providers/${p.id}/detect`, { method: "POST", silent: true }).catch(() => undefined);
+      let n = 0;
       try {
         const r = await api<Provider>(`/providers/${p.id}/fetch-models`, { method: "POST" });
-        const n = Array.isArray(r?.models) ? r.models.length : 0;
-        toast(n ? `Provider created — ${n} model${n === 1 ? "" : "s"} fetched` : "Provider created — the provider answered, but it has no models", n ? "ok" : "info");
+        n = Array.isArray(r?.models) ? r.models.length : 0;
       } catch (e) {
         // The provider is there — only the model list is missing. Say what is wrong.
         toast(`The provider was created, but the models could not be fetched: ${(e as Error)?.message || e}`, "err");
       }
+      // The endpoints are checked once more — now a real model is known, so the
+      // chat path of the provider is found reliably.
+      await api(`/providers/${p.id}/detect`, { method: "POST", silent: true }).catch(() => undefined);
+      toast(n ? `Provider created — ${n} model${n === 1 ? "" : "s"} fetched` : "Provider created — the provider answered, but it has no models", n ? "ok" : "info");
       setPicked(p.id);
       reload();
     } catch (e) {

@@ -13,6 +13,16 @@ export function seedAll(): Promise<void> {
         if (!have.has(p.id)) await store.put("providers", p.id, { ...p, order: i });
         i++;
       }
+      /* The models of a built-in provider are the baseline: a fetch may add
+         models, it never removes the ones that ship with Lumivane. */
+      for (const p of PRESET_PROVIDERS) {
+        const cur = await store.get<Provider>("providers", p.id);
+        if (!cur) continue;
+        const missing = p.models.filter((m) => !cur.models.some((x) => x.id === m.id));
+        if (!missing.length) continue;
+        await store.put("providers", p.id, { ...cur, models: [...cur.models, ...missing] });
+        log("info", "providers", `Restored ${missing.length} built-in model(s) of ${p.name}`);
+      }
       const mcp = new Set((await store.list<McpServer>("mcp")).map((p) => p.id));
       for (const m of PRESET_MCP) if (!mcp.has(m.id)) await store.put("mcp", m.id, m);
       const sk = new Set((await store.list<Skill>("skills")).map((p) => p.id));
@@ -299,7 +309,9 @@ export async function detectEndpoints(p: Provider) {
       break;
     }
   }
-  for (const path of ["/chat/completions", "/v1/chat/completions"]) {
+  /* The chat path differs from provider to provider — the usual ones are
+     tried until one of them answers. */
+  for (const path of ["/chat/completions", "/v1/chat/completions", "/api/chat/completions", "/api/v1/chat/completions", "/openai", "/v1/openai", "/chat", "/api/chat"]) {
     const r = await probe(path, "POST", { model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 });
     if (r && r.res.status !== 404 && r.res.status !== 405) {
       ep.chat = path;
