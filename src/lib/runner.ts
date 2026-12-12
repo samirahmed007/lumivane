@@ -1158,6 +1158,7 @@ async function agentMain(ctx: Ctx) {
   const recentNames: string[] = [];
   let toolCalls = 0;
   let capped = false;
+  let stuckHits = 0;
   const MAX_TOOL_CALLS = 60;
   const repeatKey = (name: string, args: Record<string, string>) => `${name}:${JSON.stringify(args).slice(0, 400)}`;
   const tooOften = (name: string, args: Record<string, string>) => {
@@ -1209,6 +1210,14 @@ async function agentMain(ctx: Ctx) {
         break;
       }
       if (stuck) {
+        stuckHits++;
+        if (stuckHits >= 2) {
+          // The model ignores the hint — the run ends with a summary.
+          capped = true;
+          sink.emit({ t: "status", text: "The same call was repeated again and again — the run ends with a summary." });
+          msgs.push({ role: "user", content: `You called ${calls[0].name} again and again with the same result and nothing changed. Do not call any tool any more: give the final summary of what is done.` });
+          break;
+        }
         sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
         msgs.push({ role: "user", content: `You called ${calls[0].name} again and again with the same result and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
         continue;
@@ -1260,11 +1269,21 @@ async function agentMain(ctx: Ctx) {
     toolCalls++;
     if (toolCalls > MAX_TOOL_CALLS) {
       capped = true;
+      if (turn.toolId) sink.emit({ t: "tool_up", id: turn.toolId, patch: { status: "error", output: "The limit of tool calls was reached — the call was not carried out." } });
       sink.emit({ t: "status", text: `The agent used ${MAX_TOOL_CALLS} tool calls — the summary follows.` });
       msgs.push({ role: "user", content: `You have used ${MAX_TOOL_CALLS} tool calls in this run, which is the limit. Give the final summary of what is done and what is left. Do not call any further tool.` });
       break;
     }
     if (tooOften(tc.name, tc.args)) {
+      stuckHits++;
+      if (turn.toolId) sink.emit({ t: "tool_up", id: turn.toolId, patch: { status: "error", output: "The call was repeated again and again — it was not carried out." } });
+      if (stuckHits >= 2) {
+        // The model ignores the hint — the run ends with a summary.
+        capped = true;
+        sink.emit({ t: "status", text: "The same call was repeated again and again — the run ends with a summary." });
+        msgs.push({ role: "assistant", content: turn.full || "…" }, { role: "user", content: `You called ${tc.name} with exactly the same arguments several times in a row and nothing changed. Do not call any tool any more: give the final summary of what is done.` });
+        break;
+      }
       sink.emit({ t: "status", text: "The same call was repeated — continuing with the next step." });
       msgs.push({ role: "assistant", content: turn.full || "…" }, { role: "user", content: `You called ${tc.name} with exactly the same arguments several times in a row and nothing changed. Stop repeating it: continue with the next step of the task, use another tool, or give the final summary.` });
       continue;

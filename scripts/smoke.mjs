@@ -205,10 +205,12 @@ if (em) {
   const run = await req("/runs", { method: "POST", body: { chatId: chat.data?.id, text: "Create a file smoke.txt with the text 'hello' and then list the files.", ref: em.ref, flags: { agent: true } } });
   const evs = await events(run.data?.runId, 300_000);
   const tools = evs.filter((e) => e.t === "tool").map((e) => e.part?.name);
-  const done = evs.filter((e) => e.t === "tool_up" && e.patch?.status === "done");
+  const ids = evs.filter((e) => e.t === "tool").map((e) => e.part?.id);
+  const finished = new Set(evs.filter((e) => e.t === "tool_up" && e.patch?.status).map((e) => e.id));
+  const okCount = evs.filter((e) => e.t === "tool_up" && e.patch?.status === "done").length;
   ok("agent called a tool", tools.length > 0, JSON.stringify(tools));
   ok("the tool names are known", tools.every((t) => !!t && !t.includes("<")), JSON.stringify(tools));
-  ok("the tool finished", done.length === tools.length && tools.length > 0, `${done.length}/${tools.length}`);
+  ok("the tool finished", tools.length > 0 && ids.every((id) => finished.has(id)), `${okCount}/${tools.length} done, ${ids.filter((id) => !finished.has(id)).length} hanging`);
 }
 
 /* ── stop ── */
