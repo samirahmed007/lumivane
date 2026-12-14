@@ -37,6 +37,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       "The endpoints of a custom provider are detected more completely: the chat path (chat/completions, v1, api, openai, …), the models path and the image and video paths are probed until the provider answers. The reason of a failure names the ways of sending the key that were tried.",
       "The plan of the agent understands every format a model writes: “- [ ] text”, “- [x] text”, “1. text”, “- text”, “TODO: text”, “✔ text” and a JSON list — the plan of the user is never empty because of the format.",
       "Every model of every provider has a button that copies its id.",
+      "The stored API key stays in the API key field itself — masked, or in the clear when it is revealed (Reveal key / Hide key / Remove key with an undo). It is not written a second time below the field.",
       "Version 2.8.0 across the project.",
     ],
   },

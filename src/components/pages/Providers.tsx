@@ -217,9 +217,13 @@ function ProviderForm({ d, set, isNew, storedKey }: { d: Record<string, string>;
           <div className="flex gap-2">
             <input
               className="input font-mono text-xs"
-              type={show ? "text" : "password"}
+              /* The masked key is written as text (so it can be read), a key
+                 that is being typed is hidden like a password. */
+              type={show || (mode === "keep" && !!storedKey) ? "text" : "password"}
               autoComplete="off"
-              value={d.apiKey ?? ""}
+              /* The stored key stays IN the field — masked, or in the clear
+                 when it is revealed. Typing replaces it. */
+              value={mode === "keep" && storedKey ? (show ? storedKey : masked) : (d.apiKey ?? "")}
               disabled={mode === "clear"}
               onChange={(e) => {
                 set("apiKey", e.target.value);
@@ -234,8 +238,7 @@ function ProviderForm({ d, set, isNew, storedKey }: { d: Record<string, string>;
               {mode === "keep" && (
                 <>
                   <span className="badge badge-ok">stored</span>
-                  <span className="font-mono text-slate-300 break-all select-all">{show ? storedKey : masked}</span>
-                  <span className="text-slate-500">kept as it is until you change it</span>
+                  <span className="text-slate-500">the key is in the field — it is kept as it is until you change it</span>
                   <button type="button" className="btn btn-sm" onClick={() => setShow(!show)}>
                     {show ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}{show ? "Hide key" : "Reveal key"}
                   </button>
