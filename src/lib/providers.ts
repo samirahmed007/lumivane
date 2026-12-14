@@ -133,6 +133,25 @@ export class UpstreamError extends Error {
   }
 }
 
+/**
+ * A readable one-liner for an answer of a provider. A gateway (Cloudflare,
+ * nginx) often answers with a whole HTML page — that page says nothing to
+ * the user, so it is replaced by what actually happened.
+ */
+export function describeUpstream(status: number, body: string): string {
+  const b = String(body || "").trim();
+  const isPage = /^\s*<(!doctype html|html)/i.test(b) || /<html[\s>]/i.test(b.slice(0, 400));
+  if (isPage) {
+    if (status === 502 || status === 503 || status === 504) return `HTTP ${status}: the gateway of the provider is not reachable (it answered with an error page). This is a temporary problem of the provider — it is tried again.`;
+    if (status === 429) return "HTTP 429: the provider refused the request — too many requests (the limit of the free tier was reached).";
+    if (status === 403) return "HTTP 403: the provider refused the request (the key may be blocked or the address is not allowed).";
+    return `HTTP ${status}: the provider answered with an error page.`;
+  }
+  if (!b) return `HTTP ${status}`;
+  if (b.length > 300) return `HTTP ${status}: ${b.slice(0, 300)}…`;
+  return `HTTP ${status}: ${b}`;
+}
+
 export async function jsonFetch(url: string, init: RequestInit & { timeoutMs?: number } = {}) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(new Error("timeout")), init.timeoutMs ?? 30000);

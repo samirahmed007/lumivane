@@ -5,6 +5,7 @@ import { Code2, Copy, Download, ExternalLink, Eye, File as FileIcon, FileArchive
 import { api, copyText, cx, fmtBytes, timeAgo, toast, useIsMobile, useLocal, useResize } from "@/lib/client";
 import { monacoLangFor } from "@/lib/codemeta";
 import { Modal, PanelButton, Spinner, Tabs } from "../ui";
+import { Markdown } from "../Markdown";
 import { useTheme } from "@/lib/theme";
 
 const MONACO_DARK = { base: "vs-dark", inherit: true, rules: [], colors: { "editor.background": "#0b0d13", "editorGutter.background": "#0b0d13", "editor.lineHighlightBackground": "#ffffff0a" } } as const;
@@ -33,6 +34,97 @@ interface Artifact {
   ext: string;
   kind: "code" | "doc" | "image" | "video" | "data" | "other";
   lines?: number;
+}
+
+/* ───────── the preview of a file (no build needed) ───────── */
+const PREVIEW_HTML = ["html", "htm", "xhtml"];
+const PREVIEW_MD = ["md", "markdown", "mdx"];
+const PREVIEW_IMG = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "ico"];
+const PREVIEW_VID = ["mp4", "webm", "mov", "m4v", "ogv"];
+const PREVIEW_AUD = ["mp3", "wav", "ogg", "m4a", "flac"];
+
+/** What can be shown in the preview of a file. */
+function previewKindOf(path: string): "html" | "md" | "img" | "vid" | "aud" | "code" {
+  const e = path.split(".").pop()?.toLowerCase() || "";
+  if (PREVIEW_HTML.includes(e) || e === "svg") return "html";
+  if (PREVIEW_MD.includes(e)) return "md";
+  if (PREVIEW_IMG.includes(e)) return "img";
+  if (PREVIEW_VID.includes(e)) return "vid";
+  if (PREVIEW_AUD.includes(e)) return "aud";
+  return "code";
+}
+/** A file that can be previewed on its own (without a build). */
+function isPreviewable(path: string) {
+  return previewKindOf(path) !== "code";
+}
+const encPath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
+
+/**
+ * The preview of one file: a page in the browser, a note in Markdown, an
+ * image, a video, a sound or the code itself. No build and no server needed.
+ */
+function FilePreview({ projectId, path, reloadKey }: { projectId: string; path: string; reloadKey: number }) {
+  const kind = previewKindOf(path);
+  const [text, setText] = useState<string | null>(null);
+  const raw = `/api/workspace/${projectId}/raw/${encPath(path)}`;
+  useEffect(() => {
+    if (kind !== "md" && kind !== "code") {
+      setText(null);
+      return;
+    }
+    let stop = false;
+    setText(null);
+    api<{ content: string }>(`/workspace/${projectId}/file?path=${encodeURIComponent(path)}`, { silent: true })
+      .then((f) => {
+        if (!stop) setText(f.content ?? "");
+      })
+      .catch(() => {
+        if (!stop) setText("");
+      });
+    return () => {
+      stop = true;
+    };
+  }, [projectId, path, kind, reloadKey]);
+  /* The links of a Markdown file point to the files next to it — they are
+     rewritten so that they work in the preview too. */
+  const md = useMemo(() => {
+    const s = text ?? "";
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    return s.replace(/(!?\[[^\]]*\]\()([^)\s]+)([^)]*\))/g, (m, pre, src, post) => {
+      if (/^(https?:|data:|#|\/)/i.test(src)) return m;
+      const rel = src.split("#")[0].split("?")[0];
+      if (!rel) return m;
+      const abs = (dir ? dir + "/" : "") + rel;
+      return `${pre}${raw}/${encPath(abs)}${post}`;
+    });
+  }, [text, path, raw]);
+
+  if (kind === "html")
+    return <iframe key={reloadKey} title={`preview ${path}`} src={raw} className="w-full h-full rounded-xl bg-[#fff] border-0" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups" />;
+  if (kind === "img")
+    return (
+      /* eslint-disable-next-line @next/next/no-img-element */
+      <div className="h-full grid place-items-center p-4 overflow-auto bg-[var(--inset)]"><img key={reloadKey} src={raw} alt={path} className="max-w-full max-h-full" /></div>
+    );
+  if (kind === "vid")
+    return (
+      <div className="h-full grid place-items-center p-4 bg-black"><video key={reloadKey} src={raw} controls className="max-w-full max-h-full" /></div>
+    );
+  if (kind === "aud")
+    return (
+      <div className="h-full grid place-items-center p-6 bg-[var(--inset)]"><audio key={reloadKey} src={raw} controls className="w-full max-w-xl" /></div>
+    );
+  if (kind === "md")
+    return (
+      <div key={reloadKey} className="h-full overflow-auto p-5 bg-[var(--inset)]">
+        {text === null ? <div className="grid place-items-center h-full"><Spinner /></div> : <div className="md max-w-none"><Markdown text={md} /></div>}
+      </div>
+    );
+  return (
+    <div key={reloadKey} className="h-full overflow-auto p-3 bg-[var(--editor-bg)]">
+      {text === null ? <div className="grid place-items-center h-full"><Spinner /></div> : <pre className="text-[12px] leading-relaxed font-mono whitespace-pre-wrap break-words text-slate-300">{text}</pre>}
+    </div>
+  );
 }
 
 /* ───────── ANSI ───────── */
@@ -219,7 +311,7 @@ function where(p: { kind: string; machine?: string }): string {
   if (p.machine) return `machine: ${p.machine}`;
   return "this computer";
 }
-export function Workspace({ projectId, chatId, running, tick, followPath, onClose, onUpload, onLocal, ensureProject }: {
+export function Workspace({ projectId, chatId, running, tick, followPath, previewPath, onClose, onUpload, onLocal, ensureProject }: {
   projectId: string | null;
   chatId: string | null;
   running: boolean;
@@ -229,6 +321,8 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
   onUpload: (files: File[], paths?: string[]) => void;
   onLocal: (path: string) => void;
   ensureProject: () => Promise<string | null>;
+  /** When this changes, the file is shown in the preview. */
+  previewPath?: string | null;
 }) {
   const [tab, setTab] = useState<"code" | "artifacts" | "preview" | "publish">("code");
   const [termOpen, setTermOpen] = useLocal("term-open", true);
@@ -269,7 +363,7 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
     } catch { /* ignore */ }
     setArtBusy(false);
   }, [projectId]);
-  useEffect(() => { if (tab === "artifacts") void loadArts(); }, [tab, loadArts, tick]);
+  useEffect(() => { if (tab === "artifacts" || tab === "preview") void loadArts(); }, [tab, loadArts, tick]);
   const filteredArts = useMemo(() => {
     const q = artQ.trim().toLowerCase();
     return arts.filter((a) => (!q || a.path.toLowerCase().includes(q)) && (artKind === "all" || a.kind === artKind));
@@ -459,7 +553,23 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
       return () => clearTimeout(t);
     }
   }, [tick, tab, running]);
-  const pvUrl = !projectId ? "" : pvMode === "server" && pvPort ? `/api/proxy/${pvPort}/` : `/api/workspace/${projectId}/raw/${pvPath}`;
+  const pvUrl = !projectId ? "" : pvMode === "server" && pvPort ? `/api/proxy/${pvPort}/` : `/api/workspace/${projectId}/raw/${encPath(pvPath)}`;
+  /* The files of the workspace that can be previewed on their own. */
+  const pvFiles = useMemo(() => arts.map((a) => a.path).filter(isPreviewable), [arts]);
+  /* When the preview opens, a file that exists is shown — index.html first. */
+  useEffect(() => {
+    if (tab !== "preview" || pvMode !== "static" || !pvFiles.length) return;
+    if (pvFiles.includes(pvPath)) return;
+    const idx = pvFiles.find((p) => /(^|\/)index\.html?$/i.test(p));
+    setPvPath(idx || pvFiles[0]);
+  }, [tab, pvMode, pvFiles, pvPath]);
+  /* A file that was just saved (from the chat) is shown in the preview. */
+  useEffect(() => {
+    if (!previewPath) return;
+    setPvPath(previewPath);
+    setPvMode("static");
+    setTab("preview");
+  }, [previewPath]);
 
   // publish
   const [pubDir, setPubDir] = useState("");
@@ -583,6 +693,11 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
                     ))}
                     <div className="flex-1" />
                     <label className="flex items-center gap-1.5 text-[11px] text-slate-500 px-2 shrink-0 cursor-pointer"><input type="checkbox" className="chk" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> Follow agent</label>
+                    {active && f && isPreviewable(active) && (
+                      <button className="btn btn-ghost btn-sm mr-1" title={`Preview ${active}`} onClick={() => { setPvPath(active); setPvMode("static"); setTab("preview"); }}>
+                        <Eye className="size-3.5" /> Preview
+                      </button>
+                    )}
                     {active && f && dirty(active) && <button className="btn btn-primary btn-sm mr-2" onClick={() => save(active)}><Save className="size-3.5" /> Save</button>}
                   </div>
                   <div className="flex-1 min-h-0 relative">
@@ -662,6 +777,9 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
                       </div>
                       <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition">
                         <button className="btn btn-ghost btn-sm btn-icon" title="Open in editor" onClick={() => openFile(a.path)}><Code2 className="size-3.5" /></button>
+                        {isPreviewable(a.path) && (
+                          <button className="btn btn-ghost btn-sm btn-icon" title={`Preview ${a.path}`} onClick={() => { setPvPath(a.path); setPvMode("static"); setTab("preview"); }}><Eye className="size-3.5" /></button>
+                        )}
                         {a.kind === "image" && <a className="btn btn-ghost btn-sm btn-icon" title="Open image" href={`/api/workspace/${projectId}/raw/${a.path}`} target="_blank"><Eye className="size-3.5" /></a>}
                         <a className="btn btn-ghost btn-sm btn-icon" title="Download" href={`/api/workspace/${projectId}/download?path=${encodeURIComponent(a.path)}`}><Download className="size-3.5" /></a>
                         <button className="btn btn-ghost btn-sm btn-icon" title="Copy path" onClick={() => copyText(a.path)}><Copy className="size-3.5" /></button>
@@ -682,9 +800,15 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
             {tab === "preview" && (
               <div className="flex-1 min-h-0 flex flex-col">
                 <div className="flex flex-wrap items-center gap-2 p-2 shrink-0">
-                  <Tabs value={pvMode} onChange={setPvMode} tabs={[{ id: "static", label: "Static file" }, { id: "server", label: "Dev server" }]} />
+                  <Tabs value={pvMode} onChange={setPvMode} tabs={[{ id: "static", label: "File" }, { id: "server", label: "Dev server" }]} />
                   {pvMode === "static" ? (
-                    <input className="input !h-8 flex-1 min-w-[120px]" value={pvPath} onChange={(e) => setPvPath(e.target.value)} placeholder="index.html or out/index.html" />
+                    <>
+                      <select className="input !h-8 !w-auto max-w-[240px] text-xs" value={pvFiles.includes(pvPath) ? pvPath : pvPath} onChange={(e) => setPvPath(e.target.value)}>
+                        {pvFiles.length === 0 && <option value="">no files yet</option>}
+                        {pvFiles.map((p) => <option key={p} value={p}>{p}</option>)}
+                      </select>
+                      <input className="input !h-8 flex-1 min-w-[120px] !text-xs" value={pvPath} onChange={(e) => setPvPath(e.target.value)} placeholder="index.html, notes.md, out/index.html" />
+                    </>
                   ) : (
                     <>
                       <input className="input !h-8 w-24" value={pvPort} onChange={(e) => setPvPort(e.target.value.replace(/\D/g, ""))} placeholder="port" />
@@ -693,10 +817,21 @@ export function Workspace({ projectId, chatId, running, tick, followPath, onClos
                     </>
                   )}
                   <button className="btn btn-sm btn-icon" title="Reload preview" aria-label="Reload preview" onClick={() => setPvKey((k) => k + 1)}><RefreshCw className="size-3.5" /></button>
-                  <a className="btn btn-sm btn-icon" title="Open preview in a new tab" aria-label="Open preview in a new tab" href={pvUrl} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" /></a>
+                  {pvMode === "static" && pvPath && <a className="btn btn-sm btn-icon" title="Open preview in a new tab" aria-label="Open preview in a new tab" href={`/api/workspace/${projectId}/raw/${encPath(pvPath)}`} target="_blank" rel="noreferrer"><ExternalLink className="size-3.5" /></a>}
                 </div>
                 <div className="flex-1 min-h-0 p-2 pt-0">
-                  <iframe key={pvKey} src={pvUrl} title="preview" className="w-full h-full rounded-xl bg-[#fff]" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups" />
+                  {pvMode === "server" ? (
+                    <iframe key={pvKey} src={pvUrl} title="preview" className="w-full h-full rounded-xl bg-[#fff]" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups" />
+                  ) : pvPath ? (
+                    <FilePreview projectId={projectId} path={pvPath} reloadKey={pvKey} />
+                  ) : (
+                    <div className="h-full grid place-items-center text-sm text-slate-500 p-6 text-center">
+                      <div>
+                        <Eye className="size-6 mx-auto mb-2 opacity-40" />
+                        Pick a file to preview it — a page, a note in Markdown, an image or a video. No build needed.
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

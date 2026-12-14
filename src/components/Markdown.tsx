@@ -251,7 +251,7 @@ export function CodeBlock({ lang, meta, code, children, streaming = false }: { l
           title={open ? "Collapse the code block" : "Expand the code block"}
         >
           <Chevron open={open} className="size-3.5" />
-          {open ? "Collapse" : streaming ? "Show" : `Show all ${lines} lines`}
+          {open ? "Collapse" : streaming ? `Show ${lines} lines` : `Show all ${lines} lines`}
         </button>
       )}
     </div>

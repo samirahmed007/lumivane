@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Code2, Copy, Download, Edit3, FileText, MessageSqua
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, bus, cx, timeAgo, toast, useApi, useIsMobile, useLocal, useResize, downloadBlob, copyText, takePrefill } from "@/lib/client";
 import { applyEv } from "@/lib/reduce";
-import type { Chat, Ev, Msg, Project, Skill } from "@/lib/types";
+import type { Chat, Ev, Msg, Part, Project, Skill } from "@/lib/types";
 import { CodeCtx } from "../Markdown";
 import { ModelPicker } from "../ModelPicker";
 import { Logo, PanelButton } from "../ui";
@@ -61,6 +61,16 @@ const SUGGESTIONS = [
   { icon: Brain, t: "Explain how transformers work, with a step-by-step intuition", thinking: true },
 ];
 
+/** A message that comes from an import can have only plain text — the parts
+ *  are made here, so the view never breaks. */
+function withParts(list: Msg[] | undefined): Msg[] {
+  return (list || []).map((m) => {
+    if (Array.isArray(m.parts)) return m;
+    const text = typeof (m as unknown as { content?: unknown }).content === "string" ? String((m as unknown as { content?: string }).content) : "";
+    return { ...m, id: m.id || `m_${Math.random().toString(36).slice(2, 10)}`, createdAt: m.createdAt || Date.now(), parts: text ? [{ type: "text", text } as Part] : [] };
+  });
+}
+
 export default function Playground() {
   const mobile = useIsMobile();
   const [histOpen, setHistOpen] = useLocal("hist-open", true);
@@ -88,6 +98,8 @@ export default function Playground() {
   const [tick, setTick] = useState(0);
   const [fsTick, setFsTick] = useState(0);
   const [followPath, setFollowPath] = useState<string | null>(null);
+  /* The file that is shown in the preview of the workspace. */
+  const [pvTarget, setPvTarget] = useState<string | null>(null);
   const [value, setValue] = useState("");
   const [atts, setAtts] = useState<PendingAtt[]>([]);
   const [flags, setFlags] = useLocal<Flags>("flags", { thinking: false, web: false, agent: false });
@@ -193,7 +205,7 @@ export default function Playground() {
     if (ac.signal.aborted) return;
     if (res === "lost") {
       const c = await api<Chat>(`/chats/${id}`, { silent: true }).catch(() => null);
-      if (c && chatIdRef.current === id) setMsgs(c.messages);
+      if (c && chatIdRef.current === id) setMsgs(withParts(c.messages));
     }
     setRunning(false);
     runRef.current.msg = null;
@@ -248,7 +260,7 @@ export default function Playground() {
     setAtts([]);
     setFollowPath(null);
     stick.current = true;
-    const list = c.messages;
+    const list = withParts(c.messages);
     setMsgs(list);
     if (c.activeRunId) {
       const live = list[list.length - 1];
@@ -317,7 +329,7 @@ export default function Playground() {
       const r = await api<{ runId: string }>("/runs", { method: "POST", body: { chatId: id, text, resume: !!opts?.resume, attachments: attachments?.map(({ uploading, preview, error, ...a }) => (void uploading, void preview, void error, a)), ref, flags: opts?.flags || flags } });
       const c = await api<Chat>(`/chats/${id}`);
       setTitle(c.title);
-      setMsgs(c.messages);
+      setMsgs(withParts(c.messages));
       const live = c.messages[c.messages.length - 1];
       void attach(id, r.runId, live);
       chats.reload(true);
@@ -391,7 +403,7 @@ export default function Playground() {
       const c = await api<Chat>("/chats", { method: "POST", body: { title: `${title} (branch)`.slice(0, 100), messages: head, from: id } });
       chatIdRef.current = c.id;
       setChatId(c.id);
-      setMsgs(c.messages);
+      setMsgs(withParts(c.messages));
       setTitle(c.title);
       setProjectId(c.projectId || null);
       chats.reload(true);
@@ -423,6 +435,9 @@ export default function Playground() {
     await api(`/workspace/${pid}/file`, { method: "PUT", body: { path: filename, content: code + "\n" } });
     setFsTick((t) => t + 1);
     setFollowPath(filename);
+    /* The file is shown in the preview of the workspace right away. */
+    setPvTarget(filename);
+    setWsOpen(true);
     toast(`Saved ${filename} to the workspace`);
   };
   const toggleSkill = (name: string) => {
@@ -640,12 +655,12 @@ export default function Playground() {
             <div onPointerDown={dWs} className={cx("absolute top-0 bottom-0 left-0 w-[6px] z-20 cursor-col-resize touch-none", aWs && "active")}>
               <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-[3px] rounded-full transition-colors hover:bg-violet-400/40" />
             </div>
-            <Workspace projectId={projectId} chatId={chatId} running={running} tick={fsTick} followPath={followPath} onClose={() => setWsOpen(false)} onUpload={uploadFiles} onLocal={attachLocal} ensureProject={ensureProject} />
+            <Workspace projectId={projectId} chatId={chatId} running={running} tick={fsTick} followPath={followPath} previewPath={pvTarget} onClose={() => setWsOpen(false)} onUpload={uploadFiles} onLocal={attachLocal} ensureProject={ensureProject} />
           </aside>
         )}
         {wsOpen && mobile && (
           <div className="fixed inset-0 z-[55] bg-[var(--panel)] fade-up">
-            <Workspace projectId={projectId} chatId={chatId} running={running} tick={fsTick} followPath={followPath} onClose={() => setWsOpen(false)} onUpload={uploadFiles} onLocal={attachLocal} ensureProject={ensureProject} />
+            <Workspace projectId={projectId} chatId={chatId} running={running} tick={fsTick} followPath={followPath} previewPath={pvTarget} onClose={() => setWsOpen(false)} onUpload={uploadFiles} onLocal={attachLocal} ensureProject={ensureProject} />
           </div>
         )}
         <FolderPicker open={picker} onClose={() => setPicker(false)} onPick={attachLocal} />

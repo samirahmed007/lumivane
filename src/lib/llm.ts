@@ -1,4 +1,4 @@
-import { authHeaders, getProvider, listCombos, listProviders, refOf, parseRef, resolveUrl, UpstreamError, usable } from "./providers";
+import { authHeaders, describeUpstream, getProvider, listCombos, listProviders, refOf, parseRef, resolveUrl, UpstreamError, usable } from "./providers";
 import { authStyleOf, urlForStyle } from "./auth";
 import { getSettings } from "./store";
 import { log, errMsg } from "./logbuf";
@@ -225,6 +225,7 @@ export async function* streamChat(ref: string, req: ChatReq): AsyncGenerator<Llm
   for (const r of targets) {
     const n = attemptsFor(r, settings);
     let attempt = 0;
+    let gatewayTries = 0;
     while (attempt < n) {
       if (req.signal?.aborted) throw new Error("aborted");
       let emitted = false;
@@ -309,11 +310,21 @@ export async function* streamChat(ref: string, req: ChatReq): AsyncGenerator<Llm
         }
         const msg = errMsg(e);
         if (emitted) throw new StreamBroken(`${r.p.name}/${r.m.id}: ${msg}`);
-        fails.push(`${r.p.name} / ${r.m.id}: ${msg.slice(0, 260)}`);
+        fails.push(`${r.p.name} / ${r.m.id}: ${e instanceof UpstreamError ? describeUpstream(e.status, e.body) : msg.slice(0, 260)}`);
         log("warn", "router", `Attempt ${attempt + 1}/${n} failed → ${r.p.name} / ${r.m.id}`, msg);
         const retryable = !(e instanceof UpstreamError) || e.retryable;
         attempt++;
         if (!retryable) break;
+        /* A gateway error (502/503/504) is nearly always temporary — it is
+           tried a third time even when the user allows only one retry. */
+        const gateway = e instanceof UpstreamError && (e.status === 502 || e.status === 503 || e.status === 504);
+        if (gateway && attempt >= n) {
+          if (gatewayTries >= 2) break;
+          gatewayTries++;
+          attempt--;
+          await sleep(1200 * gatewayTries);
+          continue;
+        }
         await sleep(700 * attempt);
       } finally {
         req.signal?.removeEventListener("abort", onAbort);

@@ -18,7 +18,7 @@ import { deleteMedia, generateImage, listMedia, submitImageBatch, submitVideo, t
 import { readMedia, serveMedia, isServerless, mediaDriver, mediaDownloadName } from "./blob";
 import { ensureDirs, mimeOf, PUBLISH_DIR, serveFile, WORKSPACE_ROOT, DATA_DIR } from "./paths";
 import { APP_AUTHOR, APP_NAME, APP_TAGLINE, APP_VERSION, CHANGELOG } from "./version";
-import type { ApiKey, Chat, Combo, McpServer, MediaItem, Msg, Provider, Settings, Skill } from "./types";
+import type { ApiKey, Chat, Combo, McpServer, MediaItem, Msg, Part, Provider, Settings, Skill } from "./types";
 
 interface Ctx {
   req: Request;
@@ -506,9 +506,21 @@ on("GET", "/chats", async () => {
   const all = await store.list<Chat>("chats");
   return all.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt - a.updatedAt).map((c) => ({ id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt, pinned: c.pinned, projectId: c.projectId, count: c.messages.length, running: !!activeRunForChat(c.id) }));
 });
+/** A message that comes from outside (an import, an API call) can have only
+ *  plain text — it is turned into the shape the app uses, so nothing breaks. */
+function normalizeMessages(list: unknown): Msg[] {
+  if (!Array.isArray(list)) return [];
+  return (list as (Msg & { content?: unknown })[]).map((m) => {
+    if (!m || typeof m !== "object") return m as Msg;
+    if (Array.isArray(m.parts)) return { ...m, parts: m.parts } as Msg;
+    const text = typeof m.content === "string" ? m.content : "";
+    return { ...m, id: m.id || store.uid("m_"), createdAt: m.createdAt || Date.now(), role: m.role === "assistant" ? "assistant" : "user", parts: text ? [{ type: "text", text } as Part] : [] } as Msg;
+  });
+}
+
 on("POST", "/chats", async (c) => {
   const b = (await c.body()) as { title?: string; messages?: Msg[]; from?: string; projectId?: string };
-  const chat: Chat = { id: store.uid("chat_"), title: b.title || "New chat", createdAt: Date.now(), updatedAt: Date.now(), messages: (b.messages || []) as Msg[], projectId: b.projectId };
+  const chat: Chat = { id: store.uid("chat_"), title: b.title || "New chat", createdAt: Date.now(), updatedAt: Date.now(), messages: normalizeMessages(b.messages), projectId: b.projectId };
   const saved = await store.put("chats", chat.id, chat);
   if (b.from) log("info", "chats", `Branched chat from ${b.from} → ${chat.id}`);
   return saved;
@@ -517,7 +529,9 @@ on("GET", "/chats/:id", async (c) => {
   const chat = await store.get<Chat>("chats", c.p.id);
   if (!chat) throw bad("not found", 404);
   const run = activeRunForChat(chat.id);
-  return { ...chat, activeRunId: run?.id };
+  /* A chat that was written with plain text messages is repaired on the fly. */
+  const messages = normalizeMessages(chat.messages);
+  return { ...chat, messages, activeRunId: run?.id };
 });
 on("PUT", "/chats/:id", async (c) => {
   const cur = await store.get<Chat>("chats", c.p.id);
@@ -526,7 +540,7 @@ on("PUT", "/chats/:id", async (c) => {
   const b = (await c.body()) as Partial<Chat>;
   const next = { ...cur, updatedAt: Date.now() } as Chat;
   if (b.title !== undefined) next.title = b.title.slice(0, 120) || "Untitled";
-  if (b.messages) next.messages = b.messages;
+  if (b.messages) next.messages = normalizeMessages(b.messages);
   if (b.pinned !== undefined) next.pinned = b.pinned;
   if (b.activeSkills) next.activeSkills = b.activeSkills;
   if (b.projectId !== undefined) next.projectId = b.projectId;

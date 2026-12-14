@@ -228,7 +228,7 @@ You are an autonomous senior software engineer with FULL access to a sandboxed w
 1. NARRATE: before every tool call write one short sentence of what you are about to do and why; after a result, one short sentence of what it achieved (or what failed and your fix). Keep it natural, no filler.
 2. PLAN: for any multi-step task your FIRST action is update_plan (4-12 verifiable items). Update it after finishing each item (mark done, set next to doing). Never leave items unfinished unless truly blocked.
 3. LONG-HORIZON: keep going until the entire task is done and verified — do not stop midway, do not ask for permission to continue, do not restart finished work. If your output limit cuts you off, you will be asked to continue: resume exactly where you stopped. For very long jobs keep notes in .lumivane/PROGRESS.md (goal, done, next) so work survives context compaction; read it first if it exists.
-4. FILES: use write_file for new files (complete content, no TODO placeholders, no "rest of file" shortcuts). For existing files use apply_patch (SEARCH/REPLACE) — do not rewrite whole files. Split very large files into modules. ALL project files belong directly in the workspace root — never create a nested project folder unless the user asks for one (scaffold with \`npx create-next-app@latest . ...\`, where the dot means THIS folder).
+4. FILES: use write_file for new files (complete content, no TODO placeholders, no "rest of file" shortcuts). Write a file in ONE call with its FULL content — HTML, JSX, TSX, CSS and shell code with tags inside are fine, the tool reads them whole. Every file is read back after it is written: if the tool says it does not match what you sent, write it again (in smaller parts if it is very long). For existing files use apply_patch (SEARCH/REPLACE) — do not rewrite whole files. Split very large files into modules. ALL project files belong directly in the workspace root — never create a nested project folder unless the user asks for one (scaffold with \`npx create-next-app@latest . ...\`, where the dot means THIS folder).
 5. EXECUTE: install dependencies with run_command (e.g. npm install — NODE_ENV is development, devDependencies install). **Installing packages or toolchains ALWAYS requires the user's permission** — the run pauses and asks. If they deny, never retry: write the code by hand, drop the dependency, or tell them exactly what to install. Prefer non-interactive flags (--yes). Start servers with background=true on ports 4100-4199, then verify with curl. After building anything, RUN it (build/test/start) and fix every error. Read error output carefully; fix root causes.
 5b. LOCAL FOLDERS: when the workspace is a LOCAL folder on the user's machine, every write, patch, delete and command needs their permission too. Their files are real — never delete or overwrite anything you did not create, and never run destructive commands.
 6. VERIFY: finish only after you have evidence (build passes, server responds, tests green). Final message: a concise summary of what was built, how to run it, where the preview is (port) and anything left.
@@ -373,6 +373,8 @@ interface Turn {
   toolId?: string;
   finish: string;
   unclosed: boolean;
+  /** The name of a tool call that was cut off by the provider. */
+  truncated?: string;
   /** The tool calls the model sent with the native tool calling of the provider. */
   native?: NativeCall[];
 }
@@ -380,6 +382,8 @@ export interface NativeCall {
   id: string;
   name: string;
   args: Record<string, string>;
+  /** The provider cut the arguments off — the call is not carried out. */
+  truncated?: boolean;
 }
 
 /** Read the arguments of a native tool call (a JSON string). */
@@ -414,6 +418,8 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
   let finish = "stop";
   let usageSeen = false;
   let promptChars = 0;
+  /* The stream broke in the middle of the response. */
+  let broken = false;
   const MAXCONT = 80;
   // The markers a model can use to start a tool call. Every one of them hides
   // the call from the answer and shows the tool card instead.
@@ -506,7 +512,6 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     ctx.signal.addEventListener("abort", onAbort);
-    let broken = false;
     let got = false;
     finish = "stop";
     dedupe = cont > 0;
@@ -530,7 +535,16 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
           got = true;
           for (const c of ev.calls) {
             if (!c.name) continue;
-            nativeCalls.push({ id: c.id || `call_${nativeCalls.length + 1}`, name: c.name, args: parseNativeArgs(c.args) });
+            const id = c.id || `call_${nativeCalls.length + 1}`;
+            /* The arguments of a call that the provider cut off are not
+               valid JSON — such a call is not carried out (a half file would
+               be worse than no file). */
+            try {
+              const o = JSON.parse(String(c.args || ""));
+              nativeCalls.push({ id, name: c.name, args: normalizeArgs(o as Record<string, unknown>), truncated: false });
+            } catch {
+              nativeCalls.push({ id, name: c.name, args: parseNativeArgs(c.args), truncated: true });
+            }
           }
           complete = true;
           ac.abort();
@@ -596,8 +610,13 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
     if (completion || prompt) sink.emit({ t: "usage", prompt, completion, estimated: true });
   }
   let tool: ParsedTool | undefined;
+  let truncatedTool: string | undefined;
   let text = full;
   let fullTrim = full;
+  /* The response was cut off (the token limit or a broken connection): a tool
+     call that ends in the middle of a file must NOT be carried out — the
+     model has to send it again, complete. */
+  const cut = finish === "length" || broken || cont > 0;
   if (toolStart >= 0) {
     text = full.slice(0, toolStart);
     const span = toolBlockSpan(full.slice(toolStart));
@@ -607,16 +626,22 @@ async function llmTurn(ctx: Ctx, system: string, msgs: LlmMsg[], o: { tools: boo
     const p = parseToolBlock(block, lastToolName(ctx));
     if (p) {
       // A block that is not closed is still used when it can be read — many
-      // models leave the closing tag out.
+      // models leave the closing tag out. But when the response was cut off,
+      // the content is incomplete and the call is refused.
       const closed = p.complete || p.style === "function" || p.style === "argkv" || p.style === "json";
-      if (closed && p.name) {
+      const truncated = cut && !p.complete;
+      if (closed && p.name && !truncated) {
         tool = p;
         // the card of the tool is created now that its name is known
         if (!toolId && o.onToolOpen) toolId = o.onToolOpen(p.name);
+      } else if (truncated && p.name && o.onToolOpen && !toolId) {
+        // The card is shown, but the call is not carried out.
+        toolId = o.onToolOpen(p.name);
+        truncatedTool = p.name;
       }
     }
   }
-  return { full: fullTrim, text, tool, toolId, finish, unclosed: toolStart >= 0 && !tool, native: nativeCalls.length ? nativeCalls : undefined };
+  return { full: fullTrim, text, tool, toolId, finish, unclosed: toolStart >= 0 && !tool, truncated: truncatedTool, native: nativeCalls.length ? nativeCalls : undefined };
 }
 
 /** The closing tag of a tool block. */
@@ -636,6 +661,12 @@ function blockLooksClosed(tail: string, style: string): boolean {
   if (style === "tool_call") return /<\/tool_call\s*>/i.test(tail);
   if (style === "function") {
     if (/<\/function\s*>/i.test(tail)) return true;
+    /* The content of a parameter may contain lines that look like the end of
+       the block (the <html> of a file that is written). As long as a
+       parameter is open, the block is not closed. */
+    const opens = [...tail.matchAll(/<parameter\s*=\s*[\w.-]+\s*>/gi)].length;
+    const closes = [...tail.matchAll(/<\/parameter\s*>/gi)].length;
+    if (opens > closes) return false;
     // the parameters are complete when a line follows that is not a parameter
     for (const line of tail.split(/\r?\n/).slice(1)) {
       const l = line.trim();
@@ -879,8 +910,17 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
       } else if (!(await approval(ctx, id, "write-new", `Create ${path}`, `+ ${content.split("\n").slice(0, 40).join("\n+ ")}`))) return { output: "User denied creating this file.", error: true, summary: "denied" };
       await ws.writeText(p, path, content);
       sink.emit({ t: "fs", path });
+      /* The file is read back and compared with what the model wanted to
+         write. If the provider cut the content off, the difference is
+         reported — a half file would be worse than no file. */
+      const back = await ws.readText(p, path, 5_000_000).catch(() => null);
+      if (!back || back.content !== content) {
+        const got = back ? back.content.length : 0;
+        sink.emit({ t: "fs", path });
+        return { output: `The file ${path} was written but does not match what was sent (${got} of ${content.length} bytes were stored). The provider cut the content off. Write the file again, in smaller parts if it is very long.`, error: true, summary: "Written incomplete" };
+      }
       const n = content.split("\n").length;
-      return { output: `${existing ? "Updated" : "Created"} ${path} (${n} lines, ${content.length} bytes).`, summary: `${existing ? "Updated" : "Created"} · ${n} lines` };
+      return { output: `${existing ? "Updated" : "Created"} ${path} (${n} lines, ${content.length} bytes). The file was read back and matches.`, summary: `${existing ? "Updated" : "Created"} · ${n} lines` };
     }
     case "apply_patch": {
       const p = needProject();
@@ -1043,6 +1083,10 @@ async function runSubAgent(ctx: Ctx, role: string, task: string, parentId: strin
       const outs: { id: string; name: string; output: string }[] = [];
       for (const call of calls) {
         log2(`→ ${call.name} ${(call.args.path || call.args.command || call.args.query || call.args.url || "").slice(0, 100)}`);
+        if (call.truncated) {
+          outs.push({ id: call.id, name: call.name, output: "The call was cut off by the provider and was not carried out. Send it again, complete." });
+          continue;
+        }
         if (!tools.includes(call.name)) {
           outs.push({ id: call.id, name: call.name, output: `Tool not permitted for role ${role}. Allowed: ${tools.join(", ")}` });
           continue;
@@ -1151,7 +1195,9 @@ async function agentMain(ctx: Ctx) {
   let toolCalls = 0;
   let capped = false;
   let stuckHits = 0;
-  const MAX_TOOL_CALLS = 60;
+  /* Enough calls for a long task (a whole project), but a hard stop for a
+     model that only calls tools without ever finishing. */
+  const MAX_TOOL_CALLS = 150;
   const repeatKey = (name: string, args: Record<string, string>) => `${name}:${JSON.stringify(args).slice(0, 400)}`;
   const tooOften = (name: string, args: Record<string, string>) => {
     const key = repeatKey(name, args);
@@ -1162,8 +1208,13 @@ async function agentMain(ctx: Ctx) {
     if (recent.length < 6) return false;
     // the very same call three times in a row of calls
     if (recent.filter((k) => k === key).length >= 3) return true;
-    // one tool takes over the whole run
-    if (recentNames.length >= 20 && recentNames.filter((n) => n === name).length >= 14) return true;
+    /* One tool takes over the whole run — but only when it is called with
+       nearly the same arguments again and again. A real project needs many
+       write_file calls with different files: that is work, not a loop. */
+    if (recentNames.length >= 20 && recentNames.filter((n) => n === name).length >= 14) {
+      const variants = new Set(recent.filter((k) => k.startsWith(name + ":"))).size;
+      if (variants <= 3) return true;
+    }
     return false;
   };
   for (let iter = 0; iter < maxIter; iter++) {
@@ -1173,21 +1224,46 @@ async function agentMain(ctx: Ctx) {
     // turn into the log panel.
     if (process.env.LUMIVANE_DEBUG_PROMPT) log("info", "runner", `System prompt (${system.length} chars)`, system);
     msgs = await maybeCompact(ctx, system, msgs);
-    const turn = await llmTurn(ctx, system, msgs, {
-      tools: agent,
-      native: agent,
-      toolNames: tools,
-      sink,
-      onToolOpen: (name) => {
-        const id = store.uid("t_");
-        sink.emit({ t: "tool", part: { type: "tool", id, name, args: {}, status: "running" } });
-        return id;
-      },
-      onToolProgress: (id, chars, tail) => sink.emit({ t: "tool_up", id, patch: { meta: { streamed: chars, tail } } }),
-    });
+    let turn: Turn;
+    try {
+      turn = await llmTurn(ctx, system, msgs, {
+        tools: agent,
+        native: agent,
+        toolNames: tools,
+        sink,
+        onToolOpen: (name) => {
+          const id = store.uid("t_");
+          sink.emit({ t: "tool", part: { type: "tool", id, name, args: {}, status: "running" } });
+          return id;
+        },
+        onToolProgress: (id, chars, tail) => sink.emit({ t: "tool_up", id, patch: { meta: { streamed: chars, tail } } }),
+      });
+    } catch (e) {
+      if (ctx.signal.aborted) throw e;
+      /* The provider failed AFTER the answer was given or after files were
+         written (a gateway error, for example). The work that was done stays
+         and the run ends with a short note — a long error page on top of a
+         finished answer helps nobody. */
+      const worked = msgs.some((m) => m.role === "assistant" && (typeof m.content === "string" ? m.content.trim().length > 0 : true));
+      if (!worked) throw e;
+      const reason = errMsg(e).split(String.fromCharCode(10))[0].slice(0, 300);
+      log("warn", "agent", "The provider failed after the work was done", reason);
+      sink.emit({ t: "status", text: `The provider failed on the next step: ${reason}` });
+      sink.emit({ t: "text", d: "\n\n_The provider failed on the next step (" + reason + "). Everything that was done before is saved._" });
+      break;
+    }
     /* ── native tool calls (the provider sent real tool_calls) ── */
     if (turn.native?.length) {
       const calls = turn.native;
+      /* A call whose arguments the provider cut off is not carried out — the
+         model has to send it again, complete. A half file would be worse than
+         no file. */
+      const cutCalls = calls.filter((c) => c.truncated);
+      if (cutCalls.length && agent && iter < maxIter - 1) {
+        sink.emit({ t: "status", text: `The answer of the model was cut off in the middle of ${cutCalls[0].name} — it was not carried out. The model is asked to send it again.` });
+        msgs.push({ role: "assistant", content: turn.text || "…" }, { role: "user", content: `Your ${cutCalls[0].name} call was cut off in the middle — the arguments were not complete, so the call was NOT carried out. Send the complete call again. If the content is very long, split it into several smaller calls.` });
+        continue;
+      }
       // The same call again and again means the model is stuck — it is told to
       // go on instead of burning the whole budget.
       let stuck = false;
@@ -1243,6 +1319,17 @@ async function agentMain(ctx: Ctx) {
     }
     if (!turn.tool) {
       if (turn.toolId) sink.emit({ t: "tool_up", id: turn.toolId, patch: { status: "error", output: "The tool call was cut off and never closed." } });
+      /* The provider cut the response in the middle of a tool call (a long
+         file, for example). The call is NOT carried out — a half file would
+         be worse than no file. The model has to send it again. */
+      if (agent && turn.truncated && iter < maxIter - 1) {
+        sink.emit({ t: "status", text: `The answer of the model was cut off in the middle of ${turn.truncated} — it was not carried out. The model is asked to send it again.` });
+        msgs.push({
+          role: "assistant",
+          content: turn.full || "…",
+        }, { role: "user", content: `Your ${turn.truncated} call was cut off in the middle — the response ended before it was complete, so it was NOT carried out. Send the complete call again. If the content is very long, split it into several smaller calls (write the file in parts).` });
+        continue;
+      }
       if (agent && turn.unclosed && iter < maxIter - 1) {
         msgs.push({ role: "assistant", content: turn.full }, { role: "user", content: "Your last tool call was incomplete (missing </tool>). Re-send the complete tool call, splitting very large files into smaller ones if needed." });
         continue;

@@ -58,5 +58,6 @@ export function applyEv(msg: Msg, ev: Ev): Msg {
 }
 
 export function msgText(m: Msg): string {
-  return m.parts.filter((p): p is Extract<Part, { type: "text" }> => p.type === "text").map((p) => p.text).join("\n\n");
+  const parts = Array.isArray(m.parts) ? m.parts : [];
+  return parts.filter((p): p is Extract<Part, { type: "text" }> => p.type === "text").map((p) => p.text).join("\n\n");
 }

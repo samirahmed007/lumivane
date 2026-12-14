@@ -25,6 +25,18 @@ export interface ParsedTool {
 /** Parameters whose value is raw text (never trimmed, never JSON-quoted). */
 export const BLOCK_PARAMS = new Set(["content", "diff", "command", "args", "task", "items", "text"]);
 
+/**
+ * The names of all parameters of the tools. A tag with another name inside a
+ * block parameter (the <html> of a file that is written, for example) belongs
+ * to the CONTENT of the parameter and not to the next parameter.
+ */
+export const PARAM_NAMES = new Set([
+  "path", "content", "diff", "command", "cwd", "background", "timeout", "query", "url",
+  "items", "name", "args", "task", "role", "recursive", "start_line", "end_line",
+  "pattern", "include", "pid", "from", "to", "server", "tool", "dir", "paths",
+  "old_path", "new_path", "replace", "description", "message", "title",
+]);
+
 /** The zero-width space some models put inside the tool tags. */
 const clean = (s: string) => s.replace(/\u200b/g, "");
 
@@ -89,9 +101,23 @@ function parseTagParams(body: string): Record<string, string> {
     const start = hits[i].index + hits[i][0].length;
     const closeTag = `</${tag}>`;
     const close = body.indexOf(closeTag, start);
-    // a value ends at its own closing tag or at the next opening tag
-    const nextOpen = i + 1 < hits.length ? hits[i + 1].index : body.length;
-    const end = close >= 0 && close < nextOpen ? close : nextOpen;
+    let end: number;
+    if (BLOCK_PARAMS.has(tag)) {
+      /* A block parameter holds raw text — a file, a diff, a command. The
+         tags inside it (the <html> of a page that is written) belong to the
+         content and must not cut it off. It ends at its own closing tag; if
+         the model leaves that out, it ends at the next PARAMETER. */
+      if (close >= 0) {
+        end = close;
+      } else {
+        const next = hits.slice(i + 1).find((h) => PARAM_NAMES.has(h[1].toLowerCase()));
+        end = next ? next.index : body.length;
+      }
+    } else {
+      // a value ends at its own closing tag or at the next opening tag
+      const nextOpen = i + 1 < hits.length ? hits[i + 1].index : body.length;
+      end = close >= 0 && close < nextOpen ? close : nextOpen;
+    }
     const raw = body.slice(start, end);
     out[tag] = BLOCK_PARAMS.has(tag) ? raw.replace(/^\r?\n/, "").replace(/\r?\n$/, "") : raw.trim();
   }

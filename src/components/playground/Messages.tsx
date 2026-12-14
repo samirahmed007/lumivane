@@ -287,7 +287,8 @@ function MessageViewImpl({ m, i, running, isLiveMsg, projectId, onEdit, onDelete
   const streaming = m.status === "streaming";
   const outerCtx = useContext(CodeCtx);
   // Every tool part is a "run" — the counter pulses so code blocks auto-expand when work starts.
-  const runPulse = m.parts.filter((p) => p.type === "tool").length;
+  const parts = Array.isArray(m.parts) ? m.parts : [];
+  const runPulse = parts.filter((p) => p.type === "tool").length;
   const codeCtx = useMemo(() => ({ ...outerCtx, live: streaming, pulse: runPulse }), [outerCtx, streaming, runPulse]);
   if (m.role === "user") {
     return (
@@ -319,7 +320,7 @@ function MessageViewImpl({ m, i, running, isLiveMsg, projectId, onEdit, onDelete
       </div>
     );
   }
-  const lastIdx = m.parts.length - 1;
+  const lastIdx = parts.length - 1;
   const speak = () => {
     if (speaking) {
       speechSynthesis.cancel();
@@ -356,7 +357,7 @@ function MessageViewImpl({ m, i, running, isLiveMsg, projectId, onEdit, onDelete
       </div>
       <div className="min-w-0">
         <CodeCtx.Provider value={codeCtx}>
-          {m.parts.map((p, k) => {
+          {parts.map((p, k) => {
           if (p.type === "text") return p.text.trim() ? <div key={k} className={cx(streaming && k === lastIdx && "caret")}><Markdown text={p.text} /></div> : null;
           if (p.type === "think") return <Think key={k} text={p.text} live={streaming && k === lastIdx} />;
           if (p.type === "tool") return <ToolCard key={p.id} p={p} running={running} onApprove={onApprove} />;
@@ -378,7 +379,7 @@ function MessageViewImpl({ m, i, running, isLiveMsg, projectId, onEdit, onDelete
           return null;
         })}
         </CodeCtx.Provider>
-        {streaming && m.parts.length === 0 && !m.statusText && <div className="flex gap-1.5 py-2"><span className="size-2 rounded-full bg-violet-400 pulse-dot" /><span className="size-2 rounded-full bg-violet-400 pulse-dot [animation-delay:.2s]" /><span className="size-2 rounded-full bg-violet-400 pulse-dot [animation-delay:.4s]" /></div>}
+        {streaming && parts.length === 0 && !m.statusText && <div className="flex gap-1.5 py-2"><span className="size-2 rounded-full bg-violet-400 pulse-dot" /><span className="size-2 rounded-full bg-violet-400 pulse-dot [animation-delay:.2s]" /><span className="size-2 rounded-full bg-violet-400 pulse-dot [animation-delay:.4s]" /></div>}
         {streaming && m.statusText && <div className="flex items-center gap-2 text-xs text-amber-200/90 py-1.5"><Loader2 className="size-3.5 animate-spin" />{m.statusText}</div>}
         {m.status === "error" && m.error && (
           <div className="mt-2 rounded-xl bg-rose-400/[.07] ring-1 ring-rose-400/25 p-3 text-[13px] text-rose-200 flex gap-2.5">
