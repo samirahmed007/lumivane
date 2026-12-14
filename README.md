@@ -298,11 +298,14 @@ The repository ships the scripts used to check the app before a release:
 node scripts/smoke.mjs http://localhost:3001   # 32 checks: providers, chat, agent, stop/resume, workspace, skills, gateway
 node scripts/agent-tools.mjs http://localhost:3001   # the tool protocol with every usable provider
 node scripts/test-toolparse.mjs   # every argument format of the tool protocol
+node scripts/fresh-release.mjs http://localhost:3001   # back to a fresh state (no test chats, no test media, no test providers)
 bash scripts/verify_studio.sh     # Media Studio end to end (image, video, extend, sequence)
 bash scripts/publish/verify-public.sh   # the packaged site, end to end
 ```
 
-The smoke test walks through a **running** instance (laptop, desktop app, self‑hosted server or the published deployment) and uses the real providers — no mocks. The models are tried one after the other, so a provider that is at its rate limit does not fail the whole run.
+The smoke test walks through a **running** instance (laptop, desktop app, self‑hosted server or the published deployment) and uses the real providers — no mocks. The models are tried one after the other, so a provider that is at its rate limit does not fail the whole run. Only the free providers without a key are used (free‑ai, Pollinations); a private provider of the user is never touched.
+
+**A release is fresh.** The installer, the deployment and the repository never carry a test chat, a generated image or a custom provider — `scripts/fresh-release.mjs` brings a running instance back to that state.
 
 ---
 
