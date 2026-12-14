@@ -102,6 +102,27 @@ const base = `http://127.0.0.1:${port}/v1`;
 console.log(`\nCustom providers — ${BASE}\n`);
 console.log(`  (the test provider listens on ${base})\n`);
 
+/* Is the test provider reachable from the app? A cloud instance cannot reach
+   a server on this computer — those cases are skipped then, not failed. */
+let reachable = true;
+{
+  const probe = await req("/providers", { method: "POST", body: { name: "Test Reachability", baseUrl: base, apiKey: KEY } });
+  const id = probe.data?.id;
+  if (!id) {
+    console.log("  · the app did not take the provider — the providers with a server on this computer are skipped\n");
+    reachable = false;
+  } else {
+    const fetched = await req(`/providers/${id}/fetch-models`, { method: "POST" });
+    await req(`/providers/${id}`, { method: "DELETE" });
+    const msg = String(fetched.data?.error || "");
+    if (/fetch failed|network|ENOTFOUND|ECONNREFUSED|getaddrinfo/i.test(msg)) {
+      console.log(`  · the test provider is not reachable from this instance (${msg.slice(0, 120)})`);
+      console.log("    (the providers with a server on this computer are skipped — the public one is still tested)\n");
+      reachable = false;
+    }
+  }
+}
+
 const cases = [
   { id: "header", name: "Test Header", style: "header", pasted: KEY },
   { id: "query", name: "Test Query", style: "query", pasted: KEY },
@@ -112,7 +133,7 @@ const cases = [
 
 const created = [];
 try {
-  for (const c of cases) {
+  for (const c of reachable ? cases : []) {
     required = c.style === "pasted" ? "header" : c.style;
     /* the provider is created exactly like in the app */
     const created_ = await req("/providers", {
@@ -170,11 +191,40 @@ try {
   }
 
   /* the way of sending the key is found — the app tried the usual ones */
-  ok("the key was tried in a header", seen.authHeaders.size >= 2, `headers: ${[...seen.authHeaders].join(", ")}`);
-  ok("the key was also tried in the query", seen.query.size > 0, `query: ${[...seen.query].join(", ")}`);
+  if (reachable) {
+    ok("the key was tried in a header", seen.authHeaders.size >= 2, `headers: ${[...seen.authHeaders].join(", ")}`);
+    ok("the key was also tried in the query", seen.query.size > 0, `query: ${[...seen.query].join(", ")}`);
+  }
+
+  /* a provider that is reachable from everywhere — a public one without a key */
+  {
+    const pub = await req("/providers", { method: "POST", body: { name: "Test Public", baseUrl: "https://text.pollinations.ai" } });
+    const id = pub.data?.id;
+    ok("a public provider is created", !!id, `${pub.status} ${JSON.stringify(pub.data).slice(0, 160)}`);
+    if (id) {
+      created.push(id);
+      const detect = await req(`/providers/${id}/detect`, { method: "POST" });
+      ok("the endpoints of the public provider are detected", !!detect.data?.endpoints?.chat, JSON.stringify(detect.data?.endpoints));
+      const fetched = await req(`/providers/${id}/fetch-models`, { method: "POST" });
+      const ids = (fetched.data?.models || []).map((m) => m.id);
+      ok("the models of the public provider are fetched", fetched.status === 200 && ids.length > 0, `${fetched.status} ${JSON.stringify(fetched.data).slice(0, 200)}`);
+      const chat = await req("/chats", { method: "POST", body: {} });
+      const run = await req("/runs", { method: "POST", body: { chatId: chat.data?.id, text: "Say: ready", ref: `${id}::${ids[0]}`, flags: {} } });
+      if (run.data?.runId) {
+        const res = await fetch(`${BASE}/api/runs/${run.data.runId}/events`);
+        const body = await res.text();
+        const events = body.split("\n").filter((l) => l.startsWith("data:")).map((l) => { try { return JSON.parse(l.slice(5)); } catch { return {}; } });
+        const answer = events.filter((e) => e.t === "text").map((e) => e.d).join("");
+        ok("the public provider answers", answer.length > 0, JSON.stringify(events.find((e) => e.t === "end")).slice(0, 200));
+      } else {
+        ok("the public provider answers", false, `${run.status} ${JSON.stringify(run.data).slice(0, 160)}`);
+      }
+      if (chat.data?.id) await req(`/chats/${chat.data.id}`, { method: "DELETE" });
+    }
+  }
 
   /* a wrong key is reported with a clear reason */
-  const wrong = await req("/providers", { method: "POST", body: { name: "Test Wrong", baseUrl: base, apiKey: "sk-wrong-key" } });
+  const wrong = reachable ? await req("/providers", { method: "POST", body: { name: "Test Wrong", baseUrl: base, apiKey: "sk-wrong-key" } }) : { data: null };
   if (wrong.data?.id) {
     created.push(wrong.data.id);
     const fetched = await req(`/providers/${wrong.data.id}/fetch-models`, { method: "POST" });
