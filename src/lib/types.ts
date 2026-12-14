@@ -44,6 +44,8 @@ export interface Provider {
   headers?: Record<string, string>;
   authHeader?: string;
   authPrefix?: string;
+  /** The query parameter that carries the key (when the provider wants it there). */
+  authQuery?: string;
   endpoints: { chat: string; models: string; image?: string; imageEdit?: string; video?: string; videoStatus?: string };
   modelsKind?: "openai" | "pollinations";
   imageKind?: "openai" | "pollinations" | "fal";

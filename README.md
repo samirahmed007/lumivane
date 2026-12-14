@@ -61,7 +61,8 @@ No account, no cloud dependency and **no key required to try it**: the catalogue
 - `auto` mode: the chain decides, the first answer wins, the rest stay as a fallback.
 - Per‑model toggles, "single attempt" switches, capability tests (chat / stream / tools / vision / reasoning) and automatic endpoint detection for custom providers.
 - Any OpenAI‑compatible endpoint can be added in seconds: base URL, key, auth header, extra body fields.
-- **“Create & auto‑configure”** detects the endpoints of a new provider, fetches its models and reports the result — with the reason when it fails.
+- **“Create & auto‑configure”** detects the endpoints of a new provider (chat, models, image, video), fetches its models and reports the result — with the reason when it fails.
+- The **way of sending the key** is found by itself: Bearer, `x-api-key`, `api-key`, the raw key or the key in the URL are tried one after the other, and the one that works is kept for the chat, the image and the video. A key that was copied with “Bearer ” in front of it or with quotes around it is cleaned.
 - A **fetch never throws the catalogue away**: the models that are already there keep their state (enabled, tested, custom) and the capabilities of the answer (tools, vision, reasoning, the token limits) are read from every kind of provider.
 - The **stored API key** is shown masked and can be revealed, hidden again or removed (with an undo). A configuration is kept until it is really changed.
 
@@ -298,6 +299,8 @@ The repository ships the scripts used to check the app before a release:
 node scripts/smoke.mjs http://localhost:3001   # 32 checks: providers, chat, agent, stop/resume, workspace, skills, gateway
 node scripts/agent-tools.mjs http://localhost:3001   # the tool protocol with every usable provider
 node scripts/test-toolparse.mjs   # every argument format of the tool protocol
+node scripts/test-plan-auth.mjs   # the plan of the agent and the cleaning of the key
+node scripts/test-custom-provider.mjs http://localhost:3001   # a custom provider against a real HTTP server (every way of sending the key)
 node scripts/fresh-release.mjs http://localhost:3001   # back to a fresh state (no test chats, no test media, no test providers)
 bash scripts/verify_studio.sh     # Media Studio end to end (image, video, extend, sequence)
 bash scripts/publish/verify-public.sh   # the packaged site, end to end

@@ -8,6 +8,7 @@ import { callMcp, mcpCatalogText } from "./mcp";
 import { fetchUrlText, webSearch } from "./web";
 import { extractBlocks } from "./codemeta";
 import { BLOCK_PARAMS, findToolCall, normalizeArgs, parseToolBlock, toolBlockSpan } from "./toolparse";
+import { parsePlan } from "./plan";
 import * as ws from "./workspace";
 import { mimeOf } from "./paths";
 import type { Att, Chat, Ev, Msg, Part, Project, Settings, Skill } from "./types";
@@ -142,7 +143,7 @@ const TOOL_DOCS: Record<string, string> = {
   stop_process: `stop_process — stop a background process by pid.\n<tool name="stop_process">\n<pid>1234</pid>\n</tool>`,
   web_search: `web_search — search the web (free).\n<tool name="web_search">\n<query>next.js 16 app router caching</query>\n</tool>`,
   fetch_url: `fetch_url — fetch a web page as text.\n<tool name="fetch_url">\n<url>https://example.com</url>\n</tool>`,
-  update_plan: `update_plan — publish/refresh the live to-do plan shown to the user with a progress bar. [ ]=todo [~]=doing [x]=done. Send the FULL list every time.\n<tool name="update_plan">\n<items>\n- [x] Scaffold project\n- [~] Build dashboard UI\n- [ ] Run build & verify\n</items>\n</tool>`,
+  update_plan: `update_plan — publish/refresh the live to-do plan shown to the user with a progress bar. [ ]=todo [~]=doing [x]=done. Send the FULL list every time, one item per line ("- [x] Scaffold project" and "- Scaffold project" both work).\n<tool name="update_plan">\n<items>\n- [x] Scaffold project\n- [~] Build dashboard UI\n- [ ] Run build & verify\n</items>\n</tool>`,
   load_skill: `load_skill — load the full instructions of a skill from the catalog.\n<tool name="load_skill">\n<name>fullstack</name>\n</tool>`,
   spawn_subagent: `spawn_subagent — delegate a focused sub-task to an isolated sub-agent with its own context (roles: explore = read-only codebase research, research = web research, coder = implements a self-contained change, reviewer = reviews/tests). Returns its report.\n<tool name="spawn_subagent">\n<role>explore</role>\n<task>Find where authentication is implemented and summarise it.</task>\n</tool>`,
   mcp_call: `mcp_call — call a tool of an MCP server from the MCP catalog below.\n<tool name="mcp_call">\n<server>deepwiki</server>\n<tool>ask_question</tool>\n<args>{"repoName":"vercel/next.js","question":"..."}</args>\n</tool>`,
@@ -173,7 +174,7 @@ const TOOL_SUMMARY: Record<string, string> = {
   stop_process: "stop_process(pid) — stop a background process",
   web_search: "web_search(query) — search the web",
   fetch_url: "fetch_url(url) — read a web page as text",
-  update_plan: "update_plan(items) — the plan, one line per item: [ ] todo, [~] doing, [x] done",
+  update_plan: "update_plan(items) — the plan, one line per item: '- [ ] text', '- [x] text' or '- text'",
   load_skill: "load_skill(name) — load the instructions of a skill",
   spawn_subagent: "spawn_subagent(role, task) — delegate a sub-task (role: explore, research, coder, reviewer)",
   mcp_call: "mcp_call(server, tool, args) — call a tool of an MCP server",
@@ -794,15 +795,6 @@ async function maybeCompact(ctx: Ctx, system: string, msgs: LlmMsg[]): Promise<L
 }
 
 /* ───────────── Tools ───────────── */
-function parsePlan(items: string) {
-  const out: { text: string; status: "todo" | "doing" | "done" }[] = [];
-  for (const line of items.split("\n")) {
-    const m = /^\s*(?:[-*]\s*)?\[([ xX~>/])\]\s*(.+)$/.exec(line);
-    if (m) out.push({ text: m[2].trim(), status: /x/i.test(m[1]) ? "done" : m[1] === " " ? "todo" : "doing" });
-  }
-  return out;
-}
-
 async function approval(ctx: Ctx, toolId: string, kind: "edit" | "write-new" | "delete" | "command" | "install", title: string, diff?: string): Promise<boolean> {
   const local = ctx.project?.kind === "local";
   const explicit = ctx.allowAll; // only set by the user clicking "Allow all for this run"
@@ -982,7 +974,7 @@ async function execTool(ctx: Ctx, call: ParsedTool, id: string): Promise<{ outpu
     }
     case "update_plan": {
       const items = parsePlan(need(a, "items"));
-      if (!items.length) return { output: "No plan items parsed. Use lines like '- [ ] text'.", error: true };
+      if (!items.length) return { output: "No plan items parsed. Write one item per line — '- [ ] text', '- text' or '1. text' all work.", error: true };
       ctx.plan = items;
       sink.emit({ t: "plan", items });
       const d = items.filter((i) => i.status === "done").length;

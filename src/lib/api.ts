@@ -4,6 +4,8 @@ import os from "node:os";
 import * as store from "./store";
 import { clearLogs, errMsg, log, logsSince } from "./logbuf";
 import { detectEndpoints, fetchModels, getProvider, listCombos, listProviders, saveProvider, testChatModel, usable } from "./providers";
+import { normalizeApiKey } from "./auth";
+import type { AuthStyle } from "./auth";
 import { completeChat } from "./llm";
 import { connect, disconnect, listMcp, mcpStatus, testServer } from "./mcp";
 import { cleanName, importSkillsFromUrl, listSkills, nameTaken } from "./skills";
@@ -151,7 +153,7 @@ on("POST", "/providers", async (c) => {
     name,
     description: b.description,
     baseUrl,
-    apiKey: typeof b.apiKey === "string" ? b.apiKey.trim() || undefined : undefined,
+    apiKey: typeof b.apiKey === "string" ? normalizeApiKey(b.apiKey) || undefined : undefined,
     requiresKey: b.requiresKey ?? !!b.apiKey,
     enabled: b.enabled ?? true,
     category: "custom",
@@ -196,12 +198,14 @@ on("PUT", "/providers/:id", async (c) => {
     (next as unknown as Record<string, unknown>)[k] = v;
   }
   // The API key is special: an empty value removes the stored key on purpose.
+  // A key that was copied with "Bearer " in front of it or with quotes around
+  // it is cleaned — such a key is rejected by every provider.
   if (typeof b.apiKey === "string") {
-    const key = b.apiKey.trim();
+    const key = normalizeApiKey(b.apiKey);
     next.apiKey = key || undefined;
   }
   // Optional text fields: an empty value clears them.
-  for (const k of ["description", "authHeader", "authPrefix", "imageKind", "videoKind", "modelsKind", "docsUrl", "notes", "defaultModel"] as const) {
+  for (const k of ["description", "authHeader", "authPrefix", "authQuery", "imageKind", "videoKind", "modelsKind", "docsUrl", "notes", "defaultModel"] as const) {
     if (typeof b[k] === "string" && !(b[k] as string).trim()) (next as unknown as Record<string, unknown>)[k] = undefined;
   }
   if (b.endpoints) {
@@ -226,11 +230,23 @@ on("POST", "/providers/:id/fetch-models", async (c) => {
   if (!p) throw bad("not found", 404);
   try {
     let used = "";
-    const models = await fetchModels(p, { onEndpoint: (ep) => (used = ep) });
+    const found: { style: AuthStyle | null } = { style: null };
+    const models = await fetchModels(p, { onEndpoint: (ep) => (used = ep), onAuthStyle: (s) => (found.style = s) });
     const next: Provider = { ...p, models, modelsFetchedAt: Date.now() };
     if (used && !p.endpoints.models) next.endpoints = { ...p.endpoints, models: used };
+    // The authentication that worked is kept, so the chat, the image and the
+    // video requests use the same way of sending the key.
+    const style = found.style;
+    if (style && !p.authHeader && !p.authQuery) {
+      if (style.header) {
+        next.authHeader = style.header;
+        next.authPrefix = style.prefix;
+      } else if (style.query) {
+        next.authQuery = style.query;
+      }
+    }
     await saveProvider(next);
-    log("info", "providers", `Fetched ${models.length} models from ${p.name}`);
+    log("info", "providers", `Fetched ${models.length} models from ${p.name}${style && style.label !== "Authorization: Bearer" ? ` (authentication: ${style.label})` : ""}`);
     return next;
   } catch (e) {
     log("error", "providers", `Model fetch failed for ${p.name}`, `${errMsg(e)}\nURL: ${p.baseUrl}${p.endpoints.models}\nCheck the base URL, models endpoint and API key.`);

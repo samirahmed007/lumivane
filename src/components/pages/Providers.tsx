@@ -1,7 +1,7 @@
 "use client";
-import { Boxes, Brain, Check, Download, Eye, EyeOff, FlaskConical, Globe, Image as ImageIcon, KeyRound, Loader2, MessageSquare, Plus, RefreshCw, Search, Star, Trash2, Video, Wand2, Wrench, X, Zap, ExternalLink } from "lucide-react";
+import { Boxes, Brain, Check, Copy, Download, Eye, EyeOff, FlaskConical, Globe, Image as ImageIcon, KeyRound, Loader2, MessageSquare, Plus, RefreshCw, Search, Star, Trash2, Video, Wand2, Wrench, X, Zap, ExternalLink } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, cx, toast, useApi, useIsMobile, useLocal, useResize } from "@/lib/client";
+import { api, copyText, cx, toast, useApi, useIsMobile, useLocal, useResize } from "@/lib/client";
 import type { ModelInfo, Provider, ProviderCategory } from "@/lib/types";
 import { Chevron, Field, LoadError, Modal, PanelButton, Spinner, Switch, Tabs } from "../ui";
 
@@ -148,6 +148,9 @@ function ModelsPanel({ p, reload }: { p: Provider; reload: () => void }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-mono text-[12.5px] truncate max-w-full">{m.id}</span>
+                    <button type="button" className="btn btn-sm btn-ghost btn-icon !h-5 !w-5" title={`Copy the model id “${m.id}”`} aria-label={`Copy the model id ${m.id}`} onClick={async () => { await copyText(m.id, "The model id was copied"); toast("Copied: " + m.id); }}>
+                      <Copy className="size-3" />
+                    </button>
                     {isDefault && <span className="badge badge-acc"><Star className="size-3" /> default</span>}
                     {m.kinds.map((k) => <span key={k} className="badge">{kindIcon(k)}{k}</span>)}
                     {m.reasoning && <span className="badge" title="reasoning"><Brain className="size-3" /></span>}
@@ -280,6 +283,7 @@ function ProviderForm({ d, set, isNew, storedKey }: { d: Record<string, string>;
           <div className="grid sm:grid-cols-2 gap-4 mt-4 fade-up">
             <Field label="Auth header name" hint="Default: Authorization">{I("authHeader", "Authorization")}</Field>
             <Field label="Auth prefix" hint="Default: “Bearer ” (use “” for raw keys like x-api-key)">{I("authPrefix", "Bearer ")}</Field>
+            <Field label="Key in the URL" hint="The parameter that carries the key — leave empty when the key goes into a header">{I("authQuery", "api_key")}</Field>
             <Field label="Image API style"><select className="input" value={d.imageKind ?? ""} onChange={(e) => set("imageKind", e.target.value)}><option value="">OpenAI-compatible (default)</option><option value="openai">openai</option><option value="pollinations">pollinations</option><option value="fal">fal.ai</option></select></Field>
             <Field label="Video API style"><select className="input" value={d.videoKind ?? ""} onChange={(e) => set("videoKind", e.target.value)}><option value="">generic async job (default)</option><option value="openai">openai (Sora)</option><option value="fal">fal.ai queue</option><option value="generic">generic</option></select></Field>
             <Field label="Extra headers (JSON)" className="sm:col-span-2"><textarea className="input font-mono text-xs min-h-[70px]" value={d.headers ?? ""} onChange={(e) => set("headers", e.target.value)} placeholder='{"X-Title":"Lumivane"}' /></Field>
@@ -295,7 +299,7 @@ const toDraft = (p: Provider): Record<string, string> => ({
   name: p.name, baseUrl: p.baseUrl, description: p.description || "",
   apiKey: "", apiKeyMode: p.apiKey ? "keep" : "none",
   ep_chat: p.endpoints.chat || "", ep_models: p.endpoints.models || "", ep_image: p.endpoints.image || "", ep_imageEdit: p.endpoints.imageEdit || "", ep_video: p.endpoints.video || "", ep_videoStatus: p.endpoints.videoStatus || "",
-  imageKind: p.imageKind || "", videoKind: p.videoKind || "", authHeader: p.authHeader || "", authPrefix: p.authPrefix ?? "",
+  imageKind: p.imageKind || "", videoKind: p.videoKind || "", authHeader: p.authHeader || "", authPrefix: p.authPrefix ?? "", authQuery: p.authQuery || "",
   headers: p.headers ? JSON.stringify(p.headers) : "", extraBody: p.extraBody ? JSON.stringify(p.extraBody) : "",
 });
 /**
@@ -311,7 +315,7 @@ const fromDraft = (d: Record<string, string>) => {
     name: d.name, baseUrl: d.baseUrl, description: d.description,
     ...(apiKey !== undefined ? { apiKey } : {}),
     endpoints: { chat: d.ep_chat || "/chat/completions", models: d.ep_models || "", image: d.ep_image || "", imageEdit: d.ep_imageEdit || "", video: d.ep_video || "", videoStatus: d.ep_videoStatus || "" },
-    imageKind: d.imageKind || "", videoKind: d.videoKind || "", authHeader: d.authHeader || "", authPrefix: d.authPrefix ?? "",
+    imageKind: d.imageKind || "", videoKind: d.videoKind || "", authHeader: d.authHeader || "", authPrefix: d.authPrefix ?? "", authQuery: d.authQuery || "",
     headers: parseJson(d.headers, "Headers"), extraBody: parseJson(d.extraBody, "Extra body"),
   };
 };
@@ -397,6 +401,11 @@ function ProviderDetail({ p, reload, drafts, setDrafts, onDeleted }: { p: Provid
           {!p.builtin && <button type="button" className="btn btn-sm btn-danger ml-auto" onClick={async () => { if (window.confirm(`Delete ${p.name}?`)) { await api(`/providers/${p.id}`, { method: "DELETE" }); onDeleted(); reload(); } }}><Trash2 className="size-3.5" /> Delete</button>}
         </div>
         {dirty && <div className="mt-3 text-[11.5px] text-amber-300 flex items-center gap-1.5"><span className="size-1.5 rounded-full bg-amber-300 shrink-0" /> Unsaved connection changes — press “Save changes” to apply them.</div>}
+        {!dirty && (p.authHeader || p.authQuery) && (
+          <div className="mt-3 text-[11.5px] text-slate-500">
+            The key is sent as <span className="font-mono text-slate-300">{p.authQuery ? `?${p.authQuery}=` : `${p.authHeader}${p.authPrefix ? ` ${p.authPrefix.trim()} …` : " …"}`}</span> — found automatically.
+          </div>
+        )}
         {p.notes && <div className="text-xs text-slate-500 mt-3">{p.notes}</div>}
       </div>
 

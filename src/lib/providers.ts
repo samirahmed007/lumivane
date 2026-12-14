@@ -1,4 +1,6 @@
 import { PRESET_PROVIDERS, PRESET_MCP, BUILTIN_SKILLS, RENAMED_BUILTIN_SKILLS, mkModel } from "./catalog";
+import { AUTH_STYLES, authStyleOf, headersForStyle, normalizeApiKey, stylesFor, urlForStyle } from "./auth";
+import type { AuthStyle } from "./auth";
 import * as store from "./store";
 import { log, errMsg } from "./logbuf";
 import type { Chat, Combo, McpServer, ModelInfo, Provider, Skill, Target } from "./types";
@@ -116,11 +118,7 @@ export function resolveUrl(p: Provider, path: string) {
 }
 
 export function authHeaders(p: Provider): Record<string, string> {
-  const h: Record<string, string> = { "content-type": "application/json", ...(p.headers || {}) };
-  const name = p.authHeader || "Authorization";
-  if (p.apiKey) h[name] = (p.authPrefix ?? "Bearer ") + p.apiKey;
-  else if (p.keyOptional) h[name] = "Bearer unused";
-  return h;
+  return headersForStyle(p, authStyleOf(p));
 }
 
 export class UpstreamError extends Error {
@@ -168,7 +166,7 @@ function modelArray(j: unknown): unknown[] {
   return [];
 }
 
-export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string) => void }): Promise<ModelInfo[]> {
+export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string) => void; onAuthStyle?: (s: AuthStyle) => void }): Promise<ModelInfo[]> {
   const existing = new Map(p.models.map((m) => [m.id, m]));
   const out: ModelInfo[] = [];
   const push = (id: string, raw?: Record<string, unknown>, force?: Partial<ModelInfo>) => {
@@ -180,36 +178,64 @@ export async function fetchModels(p: Provider, opts?: { onEndpoint?: (ep: string
   // A provider without a models endpoint is probed on the two usual paths, so
   // "Fetch models" works for every provider and not only for the ones whose
   // endpoint happens to be configured.
-  const candidates = p.endpoints.models ? [p.endpoints.models] : ["/models", "/v1/models"];
+  const candidates = p.endpoints.models ? [p.endpoints.models, "/models", "/v1/models"] : ["/models", "/v1/models"];
   let lastError: unknown = null;
+  /* The error of an endpoint that exists but does not like the key — it is
+     more useful than the "no such endpoint" of a path that does not exist. */
+  let authError: UpstreamError | null = null;
   let fetched = false;
+  /* The style of the authentication that worked — the provider is told about
+     it, so every later request (chat, image, video) uses it as well. */
+  let workingStyle: AuthStyle | null = null;
+  const styles = stylesFor(p);
+  const tried: string[] = [];
   for (const ep of candidates) {
     if (!ep) continue;
-    try {
-      const { res, json, text } = await jsonFetch(resolveUrl(p, ep), { headers: authHeaders(p), timeoutMs: 25000 });
-      if (!res.ok) {
-        lastError = new UpstreamError(res.status, text);
-        continue;
-      }
-      const arr = modelArray(json);
-      for (const it of arr) {
-        if (typeof it === "string") push(it);
-        else if (it && typeof it === "object") {
-          const o = it as Record<string, unknown>;
-          const id = String(o.id || o.name || o.model || "");
-          push(id, o);
+    for (const style of styles) {
+      let ok = false;
+      try {
+        const { res, json, text } = await jsonFetch(urlForStyle(p, ep, style), { headers: headersForStyle(p, style), timeoutMs: 25000 });
+        if (!res.ok) {
+          lastError = new UpstreamError(res.status, text);
+          if (res.status === 401 || res.status === 403) {
+            // The provider did not like this way of sending the key — the next
+            // style is tried before the whole fetch is given up.
+            tried.push(style.label);
+            authError = lastError as UpstreamError;
+            continue;
+          }
+          break;
         }
+        workingStyle = style;
+        const arr = modelArray(json);
+        for (const it of arr) {
+          if (typeof it === "string") push(it);
+          else if (it && typeof it === "object") {
+            const o = it as Record<string, unknown>;
+            const id = String(o.id || o.name || o.model || "");
+            push(id, o);
+          }
+        }
+        fetched = true;
+        opts?.onEndpoint?.(ep);
+        ok = true;
+      } catch (e) {
+        lastError = e;
       }
-      fetched = true;
-      opts?.onEndpoint?.(ep);
-      break;
-    } catch (e) {
-      lastError = e;
+      if (ok) break;
     }
+    if (fetched) break;
+    // The endpoint exists and only the key was refused — another path would
+    // only hide the reason.
+    if (authError) break;
   }
-  if (!fetched && lastError) {
-    const e = lastError as UpstreamError;
-    if (e instanceof UpstreamError && (e.status === 401 || e.status === 403)) throw new UpstreamError(e.status, e.body, `The API key was rejected (HTTP ${e.status}). Check the key of ${p.name}.`);
+  if (workingStyle) opts?.onAuthStyle?.(workingStyle);
+  if (!fetched && (authError || lastError)) {
+    const e = (authError || lastError) as UpstreamError;
+    if (e instanceof UpstreamError && (e.status === 401 || e.status === 403)) {
+      const how = tried.length ? ` Tried: ${tried.join(", ")}.` : "";
+      throw new UpstreamError(e.status, e.body, `The API key of ${p.name} was rejected (HTTP ${e.status}).${how} Check the key — a key that was copied with "Bearer " in front of it or with quotes around it is rejected by every provider.`);
+    }
     throw e;
   }
   if (p.id === "pollinations" || /(^|\.)pollinations\.ai/i.test(p.baseUrl)) {
@@ -292,14 +318,29 @@ export async function detectEndpoints(p: Provider) {
   const ep = { ...p.endpoints };
   const base = p.baseUrl.replace(/\/+$/, "");
   const model = p.models.find((m) => m.kinds.includes("chat"))?.id || "test";
-  const hdr = authHeaders(p);
+  /* The way the key is sent can differ from provider to provider — when the
+     key is rejected, the next style is tried until one is accepted. */
+  const styles = stylesFor(p);
+  let style = styles[0];
+  let styleTried = 0;
   const probe = async (path: string, method: "GET" | "POST", body?: unknown) => {
-    try {
-      const r = await jsonFetch(base + path, { method, headers: hdr, body: body ? JSON.stringify(body) : undefined, timeoutMs: 15000 });
-      return r;
-    } catch {
-      return null;
+    for (const s of styles.slice(styleTried)) {
+      try {
+        const r = await jsonFetch(urlForStyle(p, path, s), { method, headers: headersForStyle(p, s), body: body ? JSON.stringify(body) : undefined, timeoutMs: 15000 });
+        if ((r.res.status === 401 || r.res.status === 403) && s !== styles[styles.length - 1]) {
+          styleTried++;
+          continue;
+        }
+        if (s !== styles[0]) {
+          style = s;
+          findings.push(`authentication: ${s.label} ✓`);
+        }
+        return r;
+      } catch {
+        return null;
+      }
     }
+    return null;
   };
   for (const path of ["/models", "/v1/models"]) {
     const r = await probe(path, "GET");

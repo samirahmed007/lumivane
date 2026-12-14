@@ -1,4 +1,5 @@
 import { authHeaders, getProvider, listCombos, listProviders, refOf, parseRef, resolveUrl, UpstreamError, usable } from "./providers";
+import { authStyleOf, urlForStyle } from "./auth";
 import { getSettings } from "./store";
 import { log, errMsg } from "./logbuf";
 import type { ModelInfo, Provider, Settings } from "./types";
@@ -84,7 +85,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Raw upstream fetch for one target. */
 export async function fetchUpstream(r: Resolved, body: Record<string, unknown>, stream: boolean, signal?: AbortSignal, connectMs = 90000): Promise<Response> {
-  const url = resolveUrl(r.p, r.p.endpoints.chat);
+  const url = urlForStyle(r.p, r.p.endpoints.chat, authStyleOf(r.p));
   const payload: Record<string, unknown> = { ...(r.p.extraBody || {}), ...body, model: r.m.id, stream };
   const doFetch = async (pl: Record<string, unknown>) => {
     // The timeout only guards the answer headers; the body may stream for

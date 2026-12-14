@@ -1,4 +1,5 @@
 import { authHeaders, jsonFetch, listProviders, resolveUrl, usable } from "./providers";
+import { authStyleOf, urlForStyle } from "./auth";
 import * as store from "./store";
 import { ensureDirs, mimeOf } from "./paths";
 import { mediaFilePath, removeMedia, storeMedia } from "./blob";
@@ -200,11 +201,11 @@ export async function generateImage(prm: ImageParams): Promise<MediaItem[]> {
       });
       const hdr = authHeaders(p);
       delete hdr["content-type"];
-      r = await fetch(resolveUrl(p, p.endpoints.imageEdit), { method: "POST", headers: hdr, body: fd });
+      r = await fetch(urlForStyle(p, p.endpoints.imageEdit, authStyleOf(p)), { method: "POST", headers: hdr, body: fd });
     } else {
       const body: Record<string, unknown> = { model: prm.modelId, prompt: prm.negative ? `${prompt}\nAvoid: ${prm.negative}` : prompt, n, size };
       if (prm.quality) body.quality = prm.quality;
-      r = await fetch(resolveUrl(p, p.endpoints.image || "/images/generations"), { method: "POST", headers: authHeaders(p), body: JSON.stringify(body) });
+      r = await fetch(urlForStyle(p, p.endpoints.image || "/images/generations", authStyleOf(p)), { method: "POST", headers: authHeaders(p), body: JSON.stringify(body) });
     }
     const text = await r.text();
     if (!r.ok) throw new Error(`${p.name} image HTTP ${r.status}: ${text.slice(0, 500)}`);
@@ -309,7 +310,7 @@ async function runVideo(item: MediaItem, p: Provider, prm: VideoParams) {
     let bodyInit: BodyInit;
     let headers = authHeaders(p);
     if (kind === "openai") {
-      submitUrl = resolveUrl(p, p.endpoints.video || "/videos");
+      submitUrl = urlForStyle(p, p.endpoints.video || "/videos", authStyleOf(p));
       const fd = new FormData();
       fd.set("model", prm.modelId);
       fd.set("prompt", prm.prompt);
@@ -329,7 +330,7 @@ async function runVideo(item: MediaItem, p: Provider, prm: VideoParams) {
       if (prm.image) b.image_url = prm.image;
       bodyInit = JSON.stringify(b);
     } else {
-      submitUrl = resolveUrl(p, p.endpoints.video || "/videos");
+      submitUrl = urlForStyle(p, p.endpoints.video || "/videos", authStyleOf(p));
       const b: Record<string, unknown> = { model: prm.modelId, prompt: prm.prompt, duration: prm.seconds || 5, seconds: prm.seconds || 5, aspect_ratio: prm.aspect || "16:9", resolution: prm.resolution, size: sizeMap[prm.aspect || "16:9"] };
       if (prm.negative) b.negative_prompt = prm.negative;
       if (prm.seed != null) b.seed = prm.seed;
