@@ -35,3 +35,4 @@ scripts/media/*.log
 # typescript build info
 tsconfig.tsbuildinfo
 *.tsbuildinfo
+scripts/tmp/
