@@ -36,12 +36,34 @@ const storeDir = path.join(DATA_DIR, "store");
 function fileFor(col: string) {
   return path.join(storeDir, `${col.replace(/[^a-z0-9_-]/gi, "_")}.json`);
 }
+/**
+ * The records of a collection.
+ *
+ * A missing file is an empty collection. A file that cannot be read (locked,
+ * a broken disk) is an error — never an empty collection, because the next
+ * write would then throw away every record of the collection.
+ */
 function readCol(col: string): Rec[] {
+  const f = fileFor(col);
+  let raw: string;
   try {
-    const raw = fs.readFileSync(fileFor(col), "utf8");
+    raw = fs.readFileSync(f, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return [];
+    throw e;
+  }
+  try {
     const j = JSON.parse(raw);
     return Array.isArray(j) ? j : [];
-  } catch {
+  } catch (e) {
+    // The file is broken: keep it as a copy and start with an empty collection.
+    try {
+      fs.renameSync(f, `${f}.broken-${Date.now()}`);
+      log("error", "store", `The collection ${col} was broken — a copy was kept, the collection starts empty`, errMsg(e));
+    } catch {
+      log("error", "store", `The collection ${col} is broken`, errMsg(e));
+    }
     return [];
   }
 }
@@ -51,7 +73,35 @@ function writeCol(col: string, recs: Rec[]) {
   const f = fileFor(col);
   const tmp = f + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(recs), "utf8");
-  fs.renameSync(tmp, f); // atomic replace — survives crashes
+  try {
+    fs.renameSync(tmp, f); // atomic replace — survives crashes
+  } catch (e) {
+    // Windows can refuse the replace when the file is open somewhere else.
+    fs.copyFileSync(tmp, f);
+    fs.rmSync(tmp, { force: true });
+    if (e) log("warn", "store", `The collection ${col} was written with a copy`, errMsg(e));
+  }
+}
+
+/**
+ * One write at a time per collection.
+ *
+ * Reading, changing and writing back is a single step — without the lock two
+ * requests that write at the same time would throw away the change of the
+ * other one.
+ */
+const colLocks = new Map<string, Promise<unknown>>();
+function withColLock<T>(col: string, fn: () => T): Promise<T> {
+  const prev = colLocks.get(col) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  colLocks.set(
+    col,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
 }
 
 const embedded: Backend = {
@@ -66,19 +116,23 @@ const embedded: Backend = {
     return r ? (r.data as T) : null;
   },
   async put<T>(col: string, id: string, data: T) {
-    const recs = readCol(col);
-    const at = Date.now();
-    const i = recs.findIndex((x) => x.id === id);
-    if (i >= 0) recs[i] = { id, data, updatedAt: at };
-    else recs.push({ id, data, updatedAt: at });
-    writeCol(col, recs);
-    return data;
+    return withColLock(col, () => {
+      const recs = readCol(col);
+      const at = Date.now();
+      const i = recs.findIndex((x) => x.id === id);
+      if (i >= 0) recs[i] = { id, data, updatedAt: at };
+      else recs.push({ id, data, updatedAt: at });
+      writeCol(col, recs);
+      return data;
+    });
   },
   async del(col: string, id: string) {
-    writeCol(
-      col,
-      readCol(col).filter((x) => x.id !== id),
-    );
+    return withColLock(col, () => {
+      writeCol(
+        col,
+        readCol(col).filter((x) => x.id !== id),
+      );
+    });
   },
   async count(col: string) {
     return readCol(col).length;

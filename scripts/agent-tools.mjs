@@ -61,6 +61,9 @@ const providers = (await req("/providers")).data || [];
 const targets = [];
 for (const p of providers) {
   if (p.enabled === false) continue;
+  /* Only the free providers without a key are used — the private providers of
+     the user stay untouched. ANY_PROVIDER=1 tests them too. */
+  if (p.requiresKey !== false && !process.env.ANY_PROVIDER) continue;
   for (const m of p.models || []) {
     if ((m.kinds || ["chat"]).includes("chat") && m.enabled !== false) {
       targets.push({ provider: p, model: m });

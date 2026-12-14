@@ -82,6 +82,9 @@ const modelCandidates = async () => {
   const out = [];
   for (const prov of providers) {
     if (prov.enabled === false) continue;
+    /* Only the free providers without a key are used — a private provider of
+       the user is never touched by a test. */
+    if (prov.requiresKey !== false && !process.env.ANY_PROVIDER) continue;
     const list = Array.isArray(prov.models) ? prov.models : [];
     for (const m of list) {
       if (m.enabled === false || !m.id) continue;

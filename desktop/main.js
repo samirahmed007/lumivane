@@ -191,7 +191,23 @@ function createTray() {
   tray.on("double-click", showWindow);
 }
 
+/* Only one Lumivane may run at a time: two instances would share the same
+   data folder and the same port. The second one gives way to the first. */
+const isFirstInstance = app.requestSingleInstanceLock();
+if (!isFirstInstance) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!isFirstInstance) return;
   startServer();
   startBridge();
   createTray();
